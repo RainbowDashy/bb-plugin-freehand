@@ -1,0 +1,500 @@
+export const METER_HOOK_SOURCE = `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const CHUNK_BYTES = 64 * 1024;
+const MAX_SCAN_BYTES = 512 * 1024;
+const STALE_MS = 24 * 3600 * 1000;
+const SPIKE_DELTA_TOKENS = 20_000;
+
+function writeJson(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+
+function formatCompactTokens(tokens) {
+  if (tokens >= 1_000_000) {
+    const val = tokens / 1_000_000;
+    return (val >= 10 ? val.toFixed(1) : val.toFixed(2).replace(/\\.?0+$/, "")) + "M";
+  }
+  if (tokens >= 1_000) {
+    const val = tokens / 1_000;
+    return val.toFixed(1).replace(/\\.0$/, "") + "k";
+  }
+  return String(Math.max(0, Math.round(tokens)));
+}
+
+function formatElapsed(elapsedMs) {
+  const seconds = Math.max(0, elapsedMs) / 1000;
+  if (seconds < 60) return Math.round(seconds) + "s";
+  return (seconds / 60).toFixed(1) + "m";
+}
+
+function formatMeterLine({
+  step,
+  usedTokens,
+  effectiveCeilingTokens,
+  modelContextWindow,
+  cachedInputTokens,
+  checkpointCount,
+  elapsedMs,
+}) {
+  const usedStr = formatCompactTokens(usedTokens);
+  let ctxPart;
+  if (effectiveCeilingTokens > 0 && modelContextWindow > effectiveCeilingTokens) {
+    ctxPart =
+      "ctx " +
+      usedStr +
+      " / " +
+      formatCompactTokens(effectiveCeilingTokens) +
+      " auto-compact (" +
+      formatCompactTokens(modelContextWindow) +
+      " max)";
+  } else if (effectiveCeilingTokens > 0) {
+    const pct = Math.min(999, Math.round((usedTokens / effectiveCeilingTokens) * 100));
+    ctxPart = "ctx " + usedStr + " / " + formatCompactTokens(effectiveCeilingTokens) + " (" + pct + "%)";
+  } else {
+    ctxPart = "ctx " + usedStr;
+  }
+
+  const cachePct =
+    usedTokens > 0
+      ? Math.min(100, Math.max(0, Math.round((cachedInputTokens / usedTokens) * 100)))
+      : 0;
+
+  return (
+    "[meter] step " +
+    step +
+    " | " +
+    ctxPart +
+    " | cached " +
+    cachePct +
+    "% | CP #" +
+    checkpointCount +
+    " | " +
+    formatElapsed(elapsedMs)
+  );
+}
+
+function scanJsonlBackward(filePath, visitor) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const stat = fs.fstatSync(fd);
+    let pos = stat.size;
+    let totalRead = 0;
+    let carry = "";
+    const buf = Buffer.allocUnsafe(CHUNK_BYTES);
+
+    while (pos > 0 && totalRead < MAX_SCAN_BYTES) {
+      const toRead = Math.min(CHUNK_BYTES, pos, MAX_SCAN_BYTES - totalRead);
+      pos -= toRead;
+      const bytesRead = fs.readSync(fd, buf, 0, toRead, pos);
+      if (bytesRead <= 0) break;
+      totalRead += bytesRead;
+
+      const chunkStr = buf.toString("utf8", 0, bytesRead) + carry;
+      const lines = chunkStr.split("\\n");
+      const atLimit = pos === 0 || totalRead >= MAX_SCAN_BYTES;
+      carry = atLimit ? "" : (lines.shift() ?? "");
+
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        let parsed;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (visitor(parsed, line) === true) {
+          return;
+        }
+      }
+    }
+
+    if (carry.trim()) {
+      try {
+        visitor(JSON.parse(carry.trim()), carry.trim());
+      } catch {
+        // Ignore partial leading line truncated by MAX_SCAN_BYTES.
+      }
+    }
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function estimateAgyTokens(transcriptPath, session) {
+  let base = null;
+  let cached = 0;
+  let trailingChars = 0;
+
+  if (typeof transcriptPath === "string" && transcriptPath.length > 0) {
+    try {
+      scanJsonlBackward(transcriptPath, (row, rawLine) => {
+        const rowType = row?.type ?? row?.stepType;
+        if (rowType === "PLANNER_RESPONSE" && row?.status === "DONE") {
+          const u =
+            row.usage ??
+            row.metadata?.usage ??
+            row.plannerResponse?.usage ??
+            row;
+          const inp = Number(u?.input_tokens ?? u?.inputTokens ?? 0);
+          const cacheRead = Number(
+            u?.cache_read_tokens ?? u?.cacheReadTokens ?? u?.cache_read_input_tokens ?? 0,
+          );
+          const out = Number(u?.output_tokens ?? u?.outputTokens ?? 0);
+          base = inp + cacheRead + out;
+          cached = cacheRead;
+          return true;
+        }
+        if (rowType === "GENERIC" || row?.generic !== undefined) {
+          const payload =
+            typeof row.text === "string"
+              ? row.text
+              : typeof row.content === "string"
+                ? row.content
+                : rawLine;
+          trailingChars += payload.length;
+        }
+        return false;
+      });
+    } catch {
+      // Fall back to session snapshot if transcript cannot be read.
+    }
+  }
+
+  if (base === null || !Number.isFinite(base)) {
+    base = Number(session.usedTokens ?? 0);
+    cached = Number(session.cachedInputTokens ?? 0);
+  }
+  const trailingDelta = Math.round(trailingChars / 4);
+  return { base, trailingDelta, cached };
+}
+
+function estimateClaudeTokens(transcriptPath, session) {
+  let base = null;
+  let cached = 0;
+  let trailingChars = 0;
+
+  if (typeof transcriptPath === "string" && transcriptPath.length > 0) {
+    try {
+      scanJsonlBackward(transcriptPath, (row) => {
+        const msg = row?.message;
+        const usage = msg?.usage;
+        if (
+          usage &&
+          (row?.type === "assistant" || msg?.role === "assistant")
+        ) {
+          const inp = Number(usage.input_tokens ?? 0);
+          const cacheRead = Number(usage.cache_read_input_tokens ?? 0);
+          const cacheCreate = Number(usage.cache_creation_input_tokens ?? 0);
+          const out = Number(usage.output_tokens ?? 0);
+          base = inp + cacheRead + cacheCreate + out;
+          cached = cacheRead;
+          return true;
+        }
+
+        if (row?.type === "user" || msg?.role === "user") {
+          const content = msg?.content;
+          if (Array.isArray(content)) {
+            for (const block of content) {
+              if (block?.type === "tool_result") {
+                const payload =
+                  typeof block.content === "string"
+                    ? block.content
+                    : JSON.stringify(block.content ?? "");
+                trailingChars += payload.length;
+              }
+            }
+          } else if (row?.toolUseResult !== undefined) {
+            const payload =
+              typeof row.toolUseResult === "string"
+                ? row.toolUseResult
+                : JSON.stringify(row.toolUseResult);
+            trailingChars += payload.length;
+          }
+        }
+        return false;
+      });
+    } catch {
+      // Fall back to session snapshot if transcript cannot be read.
+    }
+  }
+
+  if (base === null || !Number.isFinite(base)) {
+    base = Number(session.usedTokens ?? 0);
+    cached = Number(session.cachedInputTokens ?? 0);
+  }
+  const trailingDelta = Math.round(trailingChars / 4);
+  return { base, trailingDelta, cached };
+}
+
+function readMeterState(meterPath, compactionGen) {
+  const fresh = {
+    lastBaseTokens: 0,
+    pendingDeltaTokens: 0,
+    lastEmittedTokens: 0,
+    stepCount: 0,
+    stepsSinceEmit: 0,
+    compactionGen,
+  };
+  try {
+    const raw = fs.readFileSync(meterPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.compactionGen === compactionGen) {
+      return {
+        lastBaseTokens: Number(parsed.lastBaseTokens ?? 0),
+        pendingDeltaTokens: Number(parsed.pendingDeltaTokens ?? 0),
+        lastEmittedTokens: Number(parsed.lastEmittedTokens ?? 0),
+        stepCount: Number(parsed.stepCount ?? 0),
+        stepsSinceEmit: Number(parsed.stepsSinceEmit ?? 0),
+        compactionGen,
+      };
+    }
+  } catch {
+    // Missing or unreadable meter state starts fresh.
+  }
+  return fresh;
+}
+
+function writeMeterState(meterPath, state) {
+  const tmpPath = meterPath + ".tmp." + process.pid;
+  fs.writeFileSync(tmpPath, JSON.stringify(state), { mode: 0o600 });
+  fs.renameSync(tmpPath, meterPath);
+}
+
+function main() {
+  const rawInput = fs.readFileSync(0, "utf8").trim();
+  if (!rawInput) {
+    writeJson({});
+    return;
+  }
+
+  const input = JSON.parse(rawInput);
+
+  // Subagent fast-exit.
+  if (input.agent_id || input.parentConversationId) {
+    writeJson({});
+    return;
+  }
+
+  const sessionId = input.session_id ?? input.conversationId;
+  if (
+    typeof sessionId !== "string" ||
+    sessionId.length === 0 ||
+    sessionId.includes("/") ||
+    sessionId.includes("\\\\") ||
+    sessionId.includes("..")
+  ) {
+    writeJson({});
+    return;
+  }
+
+  const hookDir = path.dirname(fileURLToPath(import.meta.url));
+  const sessionsDir = path.join(hookDir, "sessions");
+  const sessionPath = path.join(sessionsDir, sessionId + ".json");
+
+  let session;
+  try {
+    session = JSON.parse(fs.readFileSync(sessionPath, "utf8"));
+  } catch {
+    writeJson({});
+    return;
+  }
+
+  if (
+    !session ||
+    typeof session.updatedAtMs !== "number" ||
+    Date.now() - session.updatedAtMs > STALE_MS
+  ) {
+    writeJson({});
+    return;
+  }
+
+  const interval = Math.max(1, Math.min(50, Number(session.meterStepInterval ?? 5)));
+  const compactionGen = Number(session.compactionGen ?? 0);
+  const meterPath = path.join(sessionsDir, sessionId + ".meter.json");
+  const meterState = readMeterState(meterPath, compactionGen);
+  const elapsedMs =
+    typeof session.turnStartedAtMs === "number" && session.turnStartedAtMs > 0
+      ? Date.now() - session.turnStartedAtMs
+      : 0;
+
+  const isAgy =
+    input.transcriptPath !== undefined ||
+    input.invocationNum !== undefined ||
+    input.conversationId !== undefined ||
+    session.providerId === "antigravity-plus";
+
+  if (isAgy) {
+    const invocationNum = Number(input.invocationNum ?? 0);
+    if (!Number.isFinite(invocationNum) || invocationNum < 1) {
+      writeJson({});
+      return;
+    }
+
+    const { base, trailingDelta, cached } = estimateAgyTokens(
+      input.transcriptPath,
+      session,
+    );
+    const estUsedTokens = base + trailingDelta;
+    const shouldEmit =
+      invocationNum % interval === 0 ||
+      estUsedTokens - meterState.lastEmittedTokens >= SPIKE_DELTA_TOKENS;
+
+    if (!shouldEmit) {
+      writeMeterState(meterPath, meterState);
+      writeJson({});
+      return;
+    }
+
+    meterState.lastBaseTokens = base;
+    meterState.pendingDeltaTokens = trailingDelta;
+    meterState.lastEmittedTokens = estUsedTokens;
+    meterState.stepCount = invocationNum;
+    meterState.stepsSinceEmit = 0;
+    writeMeterState(meterPath, meterState);
+
+    const meterLine = formatMeterLine({
+      step: invocationNum,
+      usedTokens: estUsedTokens,
+      effectiveCeilingTokens: Number(session.effectiveCeilingTokens ?? 0),
+      modelContextWindow: Number(session.modelContextWindow ?? 0),
+      cachedInputTokens: cached,
+      checkpointCount: Number(session.checkpointCount ?? 0),
+      elapsedMs,
+    });
+
+    writeJson({
+      injectSteps: [{ systemMessage: { systemMessage: meterLine } }],
+      terminationBehavior: "",
+    });
+    return;
+  }
+
+  const isClaude =
+    input.transcript_path !== undefined || session.providerId === "claude-code";
+
+  if (isClaude) {
+    const { base, trailingDelta, cached } = estimateClaudeTokens(
+      input.transcript_path,
+      session,
+    );
+
+    const baseAdvanced = base !== meterState.lastBaseTokens;
+    if (baseAdvanced) {
+      meterState.lastBaseTokens = base;
+      meterState.stepCount += 1;
+      meterState.stepsSinceEmit += 1;
+      meterState.pendingDeltaTokens = trailingDelta;
+    } else if (trailingDelta > 0) {
+      meterState.pendingDeltaTokens = Math.max(
+        meterState.pendingDeltaTokens,
+        trailingDelta,
+      );
+    }
+
+    if (trailingDelta === 0 && input.tool_response !== undefined) {
+      const respBytes = Buffer.byteLength(JSON.stringify(input.tool_response), "utf8");
+      meterState.pendingDeltaTokens += Math.ceil(respBytes / 4);
+    }
+
+    const estUsedTokens = base + meterState.pendingDeltaTokens;
+    const shouldEmit =
+      meterState.stepsSinceEmit >= interval ||
+      estUsedTokens - meterState.lastEmittedTokens >= SPIKE_DELTA_TOKENS;
+
+    if (!shouldEmit) {
+      writeMeterState(meterPath, meterState);
+      writeJson({});
+      return;
+    }
+
+    meterState.stepsSinceEmit = 0;
+    meterState.lastEmittedTokens = estUsedTokens;
+    writeMeterState(meterPath, meterState);
+
+    const meterLine = formatMeterLine({
+      step: Math.max(1, meterState.stepCount),
+      usedTokens: estUsedTokens,
+      effectiveCeilingTokens: Number(session.effectiveCeilingTokens ?? 0),
+      modelContextWindow: Number(session.modelContextWindow ?? 0),
+      cachedInputTokens: cached,
+      checkpointCount: Number(session.checkpointCount ?? 0),
+      elapsedMs,
+    });
+
+    writeJson({
+      hookSpecificOutput: {
+        hookEventName: "PostToolUse",
+        additionalContext: meterLine,
+      },
+    });
+    return;
+  }
+
+  // Codex PostToolUse
+  const base = Number(session.usedTokens ?? 0);
+  if (base <= 0) {
+    writeJson({});
+    return;
+  }
+
+  const cached = Number(session.cachedInputTokens ?? 0);
+  const respBytes = Buffer.byteLength(JSON.stringify(input.tool_response ?? ""), "utf8");
+  const respDelta = Math.ceil(respBytes / 4);
+
+  if (base !== meterState.lastBaseTokens) {
+    meterState.lastBaseTokens = base;
+    meterState.pendingDeltaTokens = respDelta;
+    meterState.stepCount += 1;
+    meterState.stepsSinceEmit += 1;
+  } else {
+    meterState.pendingDeltaTokens += respDelta;
+  }
+
+  const estUsedTokens = base + meterState.pendingDeltaTokens;
+  const shouldEmit =
+    meterState.stepsSinceEmit >= interval ||
+    estUsedTokens - meterState.lastEmittedTokens >= SPIKE_DELTA_TOKENS;
+
+  if (!shouldEmit) {
+    writeMeterState(meterPath, meterState);
+    writeJson({});
+    return;
+  }
+
+  meterState.stepsSinceEmit = 0;
+  meterState.lastEmittedTokens = estUsedTokens;
+  writeMeterState(meterPath, meterState);
+
+  const meterLine = formatMeterLine({
+    step: Math.max(1, meterState.stepCount),
+    usedTokens: estUsedTokens,
+    effectiveCeilingTokens: Number(session.effectiveCeilingTokens ?? 0),
+    modelContextWindow: Number(session.modelContextWindow ?? 0),
+    cachedInputTokens: cached,
+    checkpointCount: Number(session.checkpointCount ?? 0),
+    elapsedMs,
+  });
+
+  writeJson({
+    hookSpecificOutput: {
+      hookEventName: "PostToolUse",
+      additionalContext: meterLine,
+    },
+  });
+}
+
+try {
+  main();
+} catch {
+  writeJson({});
+}
+`;

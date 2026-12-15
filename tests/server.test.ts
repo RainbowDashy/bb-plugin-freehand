@@ -1,0 +1,689 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  createFakePluginHost,
+  experimental_scanPublicSdkOnly,
+  makeHostResponse,
+  makeMessageDispatchHookContext,
+  makePluginAgentConfigurationContext,
+  makeQueueEntry,
+  makeThreadResponse,
+  makeTurnFailedEvent,
+} from "@get-bb/plugin-sdk/testing";
+import { afterEach, describe, expect, it } from "vitest";
+import { z } from "zod";
+import {
+  appRpcContract,
+  threadInspectorStateSchema,
+  type ThreadInspectorState,
+} from "../src/contract.js";
+import plugin, {
+  freehandCheckpointParams,
+  freehandRecallParams,
+} from "../src/server.js";
+import type { ThreadEventRow } from "../src/recall.js";
+
+const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+interface TestEnv {
+  eventsByThread: Map<string, ThreadEventRow[]>;
+  nextSeq: number;
+  backgroundTasks: Array<{
+    description: string;
+    itemId: string;
+    stoppable: boolean;
+    taskStatus: "running" | "pending" | "completed";
+    taskType: string;
+  }>;
+  queuedMessages: Array<ReturnType<typeof makeQueueEntry>>;
+  blackholeEnabled: boolean;
+  systemSubscribers: Array<(ev: { entity: "system"; type: "changed"; changes: readonly string[] }) => void>;
+  pushEvent(threadId: string, event: Omit<ThreadEventRow, "id" | "seq" | "threadId" | "createdAt">): ThreadEventRow;
+  hostCalls: Array<{ method: string; input: unknown; hostId: string }>;
+}
+
+async function setupServer(options?: {
+  blackholeEnabled?: boolean;
+  settings?: Record<string, string | number | boolean>;
+}) {
+  const env: TestEnv = {
+    eventsByThread: new Map(),
+    nextSeq: 1,
+    backgroundTasks: [],
+    queuedMessages: [],
+    blackholeEnabled: options?.blackholeEnabled ?? false,
+    systemSubscribers: [],
+    hostCalls: [],
+    pushEvent(threadId, partial) {
+      const seq = this.nextSeq++;
+      const row = {
+        id: `ev_${seq}`,
+        threadId,
+        seq,
+        createdAt: 10_000 + seq * 100,
+        ...partial,
+      } as ThreadEventRow;
+      const list = this.eventsByThread.get(threadId) ?? [];
+      list.push(row);
+      this.eventsByThread.set(threadId, list);
+      return row;
+    },
+  };
+
+  const host = makeHostResponse({ id: "host_1", name: "devbox", status: "connected" });
+
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "freehand",
+    agentSkillIds: ["freehand"],
+    settings: options?.settings,
+    experimental_callHostRpc: async ({ method, input, hostId }) => {
+      env.hostCalls.push({ method, input, hostId });
+      if (method === "syncHooks") {
+        return {
+          hookPath: "/tmp/freehand/meter-hook.mjs",
+          agyPaths: [],
+          claudePaths: [],
+          codexPaths: [],
+          sweptSessionFiles: 0,
+        };
+      }
+      if (method === "writeSession") {
+        return { ok: true };
+      }
+      if (method === "deleteSession") {
+        return { removed: 1 };
+      }
+      if (method === "getHooksStatus") {
+        return {
+          hookPath: "/tmp/freehand/meter-hook.mjs",
+          hookFileExists: true,
+          agyInstalled: true,
+          claudeInstalled: true,
+          codexInstalled: true,
+        };
+      }
+      throw new Error(`Unexpected host method: ${method}`);
+    },
+    sdk: {
+      subscribe: ((args: { event: string; callback: (ev: unknown) => void }) => {
+        if (args.event === "system:changed") {
+          env.systemSubscribers.push(args.callback as TestEnv["systemSubscribers"][number]);
+        }
+        return () => {};
+      }) as never,
+      plugins: {
+        list: async () =>
+          ({
+            plugins: env.blackholeEnabled
+              ? [{ id: "blackhole", enabled: true, status: "running" }]
+              : [{ id: "freehand", enabled: true, status: "running" }],
+          }) as never,
+      },
+      hosts: {
+        list: async () => [host],
+      },
+      projects: {
+        list: async () => [],
+      },
+      system: {
+        machineEnvironment: async () =>
+          ({
+            builtInGit: { status: "disabled", statusMessage: "" },
+            variables: [],
+          }) as never,
+      },
+      environments: {
+        get: async () => ({ id: "env_1", hostId: "host_1", path: "/repo" }) as never,
+      },
+      threads: {
+        get: async ({ threadId }) =>
+          makeThreadResponse({
+            id: threadId,
+            projectId: "proj_1",
+            environmentId: "env_1",
+            providerId: "antigravity-plus",
+            status: "idle",
+          }),
+        getPluginMetadata: async () => ({ metadata: {} }) as never,
+        updatePluginMetadata: async ({ set }) => ({ metadata: set ?? {} }) as never,
+        clearContext: async ({ threadId }) => {
+          env.pushEvent(threadId, {
+            scope: { kind: "thread" },
+            type: "thread/context/cleared",
+            data: { providerThreadId: "prov_root_1" },
+          } as never);
+          return { ok: true };
+        },
+        send: async () => ({ ok: true, delivery: "sent", messageSequence: 999 }) as never,
+        experimental_backgroundTasks: {
+          list: async () => ({ backgroundTasks: env.backgroundTasks }),
+        },
+        queuedMessages: {
+          list: async () => env.queuedMessages,
+        },
+        events: {
+          list: async ({ threadId, afterSeq, order, types, limit }) => {
+            let list = [...(env.eventsByThread.get(threadId) ?? [])];
+            if (afterSeq !== undefined) {
+              const cursor = Number(afterSeq);
+              list = list.filter((e) => e.seq > cursor);
+            }
+            if (types && types.length > 0) {
+              const allowed = new Set(types);
+              list = list.filter((e) => allowed.has(e.type));
+            }
+            if (order === "desc") {
+              list.reverse();
+            }
+            const cap = limit !== undefined ? Number(limit) : 100;
+            return list.slice(0, cap);
+          },
+        },
+      },
+    },
+  });
+
+  await plugin(bb);
+  return { bb, harness, env };
+}
+
+describe("server.ts orchestration, guards, lifecycle, overflow recovery, and blackhole stand-down", () => {
+  const disposers: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (disposers.length > 0) {
+      await disposers.pop()!();
+    }
+  });
+
+  it("keeps combined tool JSON schemas under 800 bytes and passes public-SDK-only scan", async () => {
+    const schema1 = JSON.stringify(z.toJSONSchema(freehandCheckpointParams));
+    const schema2 = JSON.stringify(z.toJSONSchema(freehandRecallParams));
+    const combinedBytes = Buffer.byteLength(schema1 + schema2, "utf8");
+    expect(combinedBytes).toBeLessThan(800);
+
+    const scan = await experimental_scanPublicSdkOnly(PACKAGE_ROOT, {
+      allow: [
+        /^@\//,
+        /^@radix-ui\//,
+        /^sonner$/,
+        /^class-variance-authority$/,
+        /^clsx$/,
+        /^tailwind-merge$/,
+        /^vaul$/,
+        /^better-sqlite3$/,
+        /^vitest(\/|$)/,
+        /^react/,
+      ],
+    });
+    expect(scan.violations).toEqual([]);
+    expect(scan.privateDependencies).toEqual([]);
+  });
+
+  it("enforces small-model gating, side-chat read-only mode, and synchronous fork inheritance", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    // Frontier main thread gets both tools + 4-line contract
+    const frontierCfg = await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: { id: "thr_main", title: "Main", parentThreadId: null, sourceThreadId: null },
+        provider: { id: "antigravity-plus", model: "gemini-4-carbon" },
+      }),
+    );
+    expect(frontierCfg.tools.map((t) => t.name)).toEqual([
+      "freehand_checkpoint",
+      "freehand_recall",
+    ]);
+    expect(frontierCfg.skills).toEqual(["freehand"]);
+    expect(frontierCfg.instructions).toContain("FreeHand Context & Working Memory");
+
+    // Small models get recall only by default
+    for (const model of ["claude-haiku-4-5", "gemini-2.5-flash", "gpt-4o-mini", "luna-fast"]) {
+      const cfg = await harness.behavior.resolveAgentConfiguration(
+        makePluginAgentConfigurationContext({
+          thread: { id: `thr_${model}`, title: null, parentThreadId: null, sourceThreadId: null },
+          provider: { id: "claude-code", model },
+        }),
+      );
+      expect(cfg.tools.map((t) => t.name)).toEqual(["freehand_recall"]);
+      expect(cfg.skills).toEqual([]);
+    }
+
+    // Commit a checkpoint on thr_main so we can test fork inheritance
+    env.pushEvent("thr_main", {
+      scope: { kind: "thread" },
+      type: "thread/tokenUsage/updated",
+      data: {
+        providerThreadId: "prov_root_1",
+        tokenUsage: {
+          modelContextWindow: 1_048_576,
+          last: {
+            inputTokens: 10_000,
+            cachedInputTokens: 25_000,
+            outputTokens: 1_000,
+            reasoningOutputTokens: 0,
+            totalTokens: 36_000,
+          },
+          total: {
+            inputTokens: 10_000,
+            cachedInputTokens: 25_000,
+            outputTokens: 1_000,
+            reasoningOutputTokens: 0,
+            totalTokens: 36_000,
+          },
+        },
+      },
+    } as never);
+
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { pinned: "Never drop tests", brief: "Core engine ready." },
+      { threadId: "thr_main", projectId: "proj_1" },
+    );
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "thr_main", projectId: "proj_1", environmentId: "env_1" }),
+      lastAssistantText: "Checkpoint complete.",
+    });
+
+    // Forked side-chat synchronously inherits pinned + brief + footer, but omits freehand_checkpoint
+    const sideChatCfg = await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: { id: "thr_side", title: "Side", parentThreadId: null, sourceThreadId: "thr_main" },
+        origin: { kind: "fork", pluginId: "side-chat" },
+        provider: { id: "antigravity-plus", model: "gemini-4-carbon" },
+      }),
+    );
+    expect(sideChatCfg.tools.map((t) => t.name)).toEqual(["freehand_recall"]);
+    expect(sideChatCfg.instructions).toContain("Never drop tests");
+    expect(sideChatCfg.instructions).toContain("Core engine ready.");
+    expect(sideChatCfg.instructions).not.toContain("Calling `freehand_checkpoint`");
+  });
+
+  it("enforces background-task guard, minimum-work floor, wait-lock, mode:'start' continuation, and hop cap", async () => {
+    const { harness, env } = await setupServer({ settings: { maxAutoCheckpoints: 1 } });
+    disposers.push(() => harness.lifecycle.dispose());
+
+    // 1. Background task refuses checkpoint
+    env.backgroundTasks = [
+      { description: "dev server", itemId: "bg_1", stoppable: true, taskStatus: "running", taskType: "command" },
+    ];
+    const bgRes = await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "WIP" },
+      { threadId: "thr_flow", projectId: "proj_1" },
+    );
+    expect(bgRes).toMatchObject({ isError: true });
+    env.backgroundTasks = [];
+
+    // 2. Minimum-work floor refuses next_step when <20k tokens and <4 tool calls
+    const lowWorkRes = await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Too early", next_step: "Keep going" },
+      { threadId: "thr_flow", projectId: "proj_1" },
+    );
+    expect(lowWorkRes).toMatchObject({ isError: true });
+
+    // Accrue >=20,000 tokens
+    env.pushEvent("thr_flow", {
+      scope: { kind: "thread" },
+      type: "thread/tokenUsage/updated",
+      data: {
+        providerThreadId: "prov_root_1",
+        tokenUsage: {
+          modelContextWindow: 512_000,
+          last: {
+            inputTokens: 5_000,
+            cachedInputTokens: 20_000,
+            outputTokens: 1_000,
+            reasoningOutputTokens: 0,
+            totalTokens: 26_000,
+          },
+          total: {
+            inputTokens: 5_000,
+            cachedInputTokens: 20_000,
+            outputTokens: 1_000,
+            reasoningOutputTokens: 0,
+            totalTokens: 26_000,
+          },
+        },
+      },
+    } as never);
+
+    // 3. Stage checkpoint with next_step -> message.dispatch must wait!
+    const staged = await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { pinned: "Ship clean", brief: "Phase 1 done.", next_step: "Execute Phase 2" },
+      { threadId: "thr_flow", projectId: "proj_1" },
+    );
+    expect(String(staged)).toContain("Checkpoint #1 staged");
+
+    const dispatchHook = harness.inspection.registrations.hooks["message.dispatch"]!;
+    const waitDecision = await dispatchHook(
+      makeMessageDispatchHookContext({
+        thread: makeThreadResponse({ id: "thr_flow", projectId: "proj_1" }),
+      }),
+    );
+    expect(waitDecision).toEqual({
+      action: "wait",
+      reason: "Applying FreeHand checkpoint…",
+    });
+
+    // 4. thread.idle applies clearContext, commits CP #1, rechecks dispatch, and sends next_step with mode:"start"
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "thr_flow", projectId: "proj_1", environmentId: "env_1" }),
+      lastAssistantText: "Phase 1 summary",
+    });
+
+    expect(harness.inspection.sdk.callsTo("threads.clearContext")).toHaveLength(1);
+    expect(harness.inspection.recheckCount).toBeGreaterThanOrEqual(1);
+    const sendCalls = harness.inspection.sdk.callsTo("threads.send");
+    expect(sendCalls).toHaveLength(1);
+    expect(sendCalls[0]![0]).toMatchObject({
+      threadId: "thr_flow",
+      mode: "start",
+      input: [{ type: "text", text: "Execute Phase 2", mentions: [] }],
+    });
+
+    // 5. Hop cap reached (maxAutoCheckpoints: 1, auto_continue_chain is now 1) -> next_step is folded into footer & paused!
+    env.pushEvent("thr_flow", {
+      scope: { kind: "thread" },
+      type: "thread/tokenUsage/updated",
+      data: {
+        providerThreadId: "prov_root_1",
+        tokenUsage: {
+          modelContextWindow: 512_000,
+          last: {
+            inputTokens: 5_000,
+            cachedInputTokens: 25_000,
+            outputTokens: 1_000,
+            reasoningOutputTokens: 0,
+            totalTokens: 31_000,
+          },
+          total: {
+            inputTokens: 5_000,
+            cachedInputTokens: 25_000,
+            outputTokens: 1_000,
+            reasoningOutputTokens: 0,
+            totalTokens: 31_000,
+          },
+        },
+      },
+    } as never);
+
+    const capped = await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Phase 2 done.", next_step: "Execute Phase 3" },
+      { threadId: "thr_flow", projectId: "proj_1" },
+    );
+    expect(String(capped)).toContain("unattended hop limit 1 reached");
+
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "thr_flow", projectId: "proj_1", environmentId: "env_1" }),
+      lastAssistantText: "Paused for confirmation.",
+    });
+    // Still only 1 threads.send call (Phase 3 was NOT auto-sent)
+    expect(harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+
+    const stateAfterCap: ThreadInspectorState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", {
+        threadId: "thr_flow",
+      }),
+    );
+    expect(stateAfterCap.mechanicalFooter).toContain("Execute Phase 3");
+    expect(stateAfterCap.mechanicalFooter).toContain("Paused for confirmation.");
+  });
+
+  it("aborts staged clear on post-stage steer, Stop interruption, or settled failure, and yields to queued messages", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    // Case A: Post-stage turn/input/accepted (user Send now steer) aborts clear
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Staged A" },
+      { threadId: "thr_steer", projectId: "proj_1" },
+    );
+    env.pushEvent("thr_steer", {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "turn/input/accepted",
+      data: { clientRequestId: "req_steer", providerThreadId: "prov_root_1" },
+    } as never);
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "thr_steer", projectId: "proj_1", environmentId: "env_1" }),
+      lastAssistantText: "Steered reply",
+    });
+    expect(harness.inspection.sdk.callsTo("threads.clearContext")).toHaveLength(0);
+
+    // Case B: Post-stage system/thread/interrupted (user Stop) aborts clear
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Staged B" },
+      { threadId: "thr_stop", projectId: "proj_1" },
+    );
+    env.pushEvent("thr_stop", {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "system/thread/interrupted",
+      data: { reason: "manual-stop" },
+    } as never);
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "thr_stop", projectId: "proj_1", environmentId: "env_1" }),
+      lastAssistantText: null,
+    });
+    expect(harness.inspection.sdk.callsTo("threads.clearContext")).toHaveLength(0);
+
+    // Case C: Non-idle settlement (failed) releases pending_checkpoint wait-lock
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Staged C" },
+      { threadId: "thr_fail", projectId: "proj_1" },
+    );
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: "thr_fail", projectId: "proj_1", status: "error" }),
+      error: "network drop",
+    });
+    const dispatchHook = harness.inspection.registrations.hooks["message.dispatch"]!;
+    const dispatchAfterFail = await dispatchHook(
+      makeMessageDispatchHookContext({
+        thread: makeThreadResponse({ id: "thr_fail", projectId: "proj_1" }),
+      }),
+    );
+    expect(dispatchAfterFail).toEqual({ action: "proceed" });
+
+    // Case D: Queued user message yields (commits CP & clears context, does NOT send next_step)
+    env.pushEvent("thr_q", {
+      scope: { kind: "thread" },
+      type: "thread/tokenUsage/updated",
+      data: {
+        providerThreadId: "prov_root_1",
+        tokenUsage: {
+          modelContextWindow: 512_000,
+          last: {
+            inputTokens: 25_000,
+            cachedInputTokens: 0,
+            outputTokens: 1_000,
+            reasoningOutputTokens: 0,
+            totalTokens: 26_000,
+          },
+          total: {
+            inputTokens: 25_000,
+            cachedInputTokens: 0,
+            outputTokens: 1_000,
+            reasoningOutputTokens: 0,
+            totalTokens: 26_000,
+          },
+        },
+      },
+    } as never);
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Staged Q", next_step: "Should yield" },
+      { threadId: "thr_q", projectId: "proj_1" },
+    );
+    env.queuedMessages = [makeQueueEntry({ threadId: "thr_q" })];
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "thr_q", projectId: "proj_1", environmentId: "env_1" }),
+      lastAssistantText: "Done before queued message",
+    });
+    expect(harness.inspection.sdk.callsTo("threads.clearContext")).toHaveLength(1);
+    expect(harness.inspection.sdk.callsTo("threads.send")).toHaveLength(0);
+    const qState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_q" }),
+    );
+    expect(qState.mechanicalFooter).toContain("Should yield");
+  });
+
+  it("detects manual thread/context/cleared and resets active working memory while preserving recall", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { pinned: "Stay crisp", brief: "Before manual clear." },
+      { threadId: "thr_manual", projectId: "proj_1" },
+    );
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "thr_manual", projectId: "proj_1", environmentId: "env_1" }),
+      lastAssistantText: "Saved.",
+    });
+
+    // Simulate a subsequent manual `bb thread clear`
+    env.pushEvent("thr_manual", {
+      scope: { kind: "thread" },
+      type: "thread/context/cleared",
+      data: { providerThreadId: "prov_root_1" },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({ id: "thr_manual", projectId: "proj_1", environmentId: "env_1" }),
+      sequence: env.nextSeq - 1,
+    });
+
+    const state = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_manual" }),
+    );
+    expect(state.activeMemory).toBe(false);
+    expect(state.pinned).toBeNull();
+    expect(state.brief).toBeNull();
+
+    // Prior checkpoint remains searchable via freehand_recall
+    const recalled = await harness.behavior.callAgentTool(
+      "freehand_recall",
+      { query: "checkpoint:1" },
+      { threadId: "thr_manual", projectId: "proj_1" },
+    );
+    expect(String(recalled)).toContain("Before manual clear.");
+  });
+
+  it("recovers once on context-window-exceeded without looping on a second failure", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    env.pushEvent("thr_ovf", {
+      scope: { kind: "thread" },
+      type: "client/turn/requested",
+      data: {
+        direction: "outbound",
+        requestId: "req_ovf_1",
+        initiator: "user",
+        senderThreadId: null,
+        source: "tell",
+        target: { kind: "new-turn" },
+        execution: {
+          model: "gemini-4-carbon",
+          permissionMode: "accept-edits",
+          reasoningLevel: "high",
+          serviceTier: "default",
+          source: "client/turn/requested",
+        },
+        input: [{ type: "text", text: "Fix the memory leak in worker.ts", mentions: [] }],
+        request: { method: "turn/start", params: {} },
+      },
+    } as never);
+
+    // First context-window-exceeded -> clears context & re-dispatches exact input + execution overrides
+    await harness.behavior.emitThreadEvent(
+      "turn.failed",
+      makeTurnFailedEvent({
+        threadId: "thr_ovf",
+        requestId: "req_ovf_1",
+        originPluginId: null,
+        errorInfo: {
+          category: "context-window-exceeded",
+          message: "Context limit exceeded",
+        } as never,
+      }),
+    );
+
+    expect(harness.inspection.sdk.callsTo("threads.clearContext")).toHaveLength(1);
+    const sends = harness.inspection.sdk.callsTo("threads.send");
+    expect(sends).toHaveLength(1);
+    expect(sends[0]![0]).toMatchObject({
+      threadId: "thr_ovf",
+      mode: "start",
+      model: "gemini-4-carbon",
+      reasoningLevel: "high",
+      permissionMode: "accept-edits",
+      input: [{ type: "text", text: "Fix the memory leak in worker.ts", mentions: [] }],
+    });
+
+    // Second consecutive failure before thread.idle must NOT trigger another recovery loop!
+    await harness.behavior.emitThreadEvent(
+      "turn.failed",
+      makeTurnFailedEvent({
+        threadId: "thr_ovf",
+        requestId: "req_ovf_2",
+        originPluginId: null,
+        errorInfo: {
+          category: "context-window-exceeded",
+          message: "Still too large",
+        } as never,
+      }),
+    );
+    expect(harness.inspection.sdk.callsTo("threads.clearContext")).toHaveLength(1);
+    expect(harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+  });
+
+  it("stands down cleanly when blackhole is enabled and toggles dynamically on plugins-changed", async () => {
+    const { harness, env } = await setupServer({ blackholeEnabled: true });
+    disposers.push(() => harness.lifecycle.dispose());
+
+    const svc = harness.behavior.runService("startup-reconcile");
+    await svc.done;
+
+    const pausedCfg = await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: { id: "thr_bh", title: null, parentThreadId: null, sourceThreadId: null },
+        provider: { id: "antigravity-plus", model: "gemini-4-carbon" },
+      }),
+    );
+    expect(pausedCfg).toEqual({ tools: [], skills: [], instructions: null });
+
+    const statusOut = await harness.behavior.runCli(["meter"]);
+    expect(statusOut.exitCode).toBe(0);
+    expect(statusOut.stdout).toContain("PAUSED");
+    expect(statusOut.stdout).toContain("Blackhole");
+
+    // Disable blackhole and fire system:changed -> plugins-changed
+    env.blackholeEnabled = false;
+    for (const cb of env.systemSubscribers) {
+      cb({ entity: "system", type: "changed", changes: ["plugins-changed"] });
+    }
+    await new Promise((r) => setTimeout(r, 20));
+
+    const activeCfg = await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: { id: "thr_bh", title: null, parentThreadId: null, sourceThreadId: null },
+        provider: { id: "antigravity-plus", model: "gemini-4-carbon" },
+      }),
+    );
+    expect(activeCfg.tools.map((t) => t.name)).toEqual([
+      "freehand_checkpoint",
+      "freehand_recall",
+    ]);
+
+    // CLI hooks uninstall + thread.deleted cleanup
+    const uninstallOut = await harness.behavior.runCli(["hooks", "uninstall"]);
+    expect(uninstallOut.exitCode).toBe(0);
+    expect(uninstallOut.stdout).toContain("uninstalled");
+  });
+});

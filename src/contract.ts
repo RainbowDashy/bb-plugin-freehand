@@ -1,0 +1,245 @@
+import { defineRpcContract } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+
+export const ANTIGRAVITY_AUTO_COMPACT_CEILING = 512_000;
+
+export const sessionSnapshotSchema = z
+  .object({
+    threadId: z.string().min(1),
+    providerId: z.string().min(1),
+    model: z.string().nullable(),
+    modelContextWindow: z.number().int().nonnegative(),
+    effectiveCeilingTokens: z.number().int().nonnegative(),
+    usedTokens: z.number().int().nonnegative(),
+    cachedInputTokens: z.number().int().nonnegative(),
+    checkpointCount: z.number().int().nonnegative(),
+    compactionGen: z.number().int().nonnegative(),
+    turnStartedAtMs: z.number().int().nonnegative(),
+    updatedAtMs: z.number().int().nonnegative(),
+    meterStepInterval: z.number().int().min(1).max(50),
+  })
+  .strict();
+
+export type SessionSnapshot = z.infer<typeof sessionSnapshotSchema>;
+
+export const hostContract = defineRpcContract({
+  syncHooks: {
+    input: z
+      .object({
+        enabled: z.boolean(),
+        geminiDirs: z.array(z.string()),
+        claudeDirs: z.array(z.string()),
+        codexHomes: z.array(z.string()),
+      })
+      .strict(),
+    output: z
+      .object({
+        hookPath: z.string(),
+        agyPaths: z.array(z.string()),
+        claudePaths: z.array(z.string()),
+        codexPaths: z.array(z.string()),
+        sweptSessionFiles: z.number().int().nonnegative(),
+      })
+      .strict(),
+  },
+  writeSession: {
+    input: z
+      .object({
+        providerThreadId: z.string().min(1),
+        session: sessionSnapshotSchema,
+      })
+      .strict(),
+    output: z.object({ ok: z.literal(true) }).strict(),
+  },
+  deleteSession: {
+    input: z
+      .object({
+        providerThreadId: z.string().min(1),
+      })
+      .strict(),
+    output: z
+      .object({
+        removed: z.number().int().nonnegative(),
+      })
+      .strict(),
+  },
+  getHooksStatus: {
+    experimental_retryable: true,
+    input: z
+      .object({
+        geminiDirs: z.array(z.string()),
+        claudeDirs: z.array(z.string()),
+        codexHomes: z.array(z.string()),
+      })
+      .strict(),
+    output: z
+      .object({
+        hookPath: z.string(),
+        hookFileExists: z.boolean(),
+        agyInstalled: z.boolean(),
+        claudeInstalled: z.boolean(),
+        codexInstalled: z.boolean(),
+      })
+      .strict(),
+  },
+});
+
+export const checkpointSummarySchema = z
+  .object({
+    cpNumber: z.number().int().positive(),
+    createdAtMs: z.number().int().nonnegative(),
+    stagedAtSeq: z.number().int().nonnegative(),
+    clearSeq: z.number().int().nonnegative(),
+    tokensBefore: z.number().int().nonnegative().nullable(),
+    pinned: z.string().nullable(),
+    brief: z.string(),
+    mechanicalFooter: z.string(),
+    nextStep: z.string().nullable(),
+    triggerKind: z.enum(["agent", "user_warm", "overflow_recovery"]),
+  })
+  .strict();
+
+export type CheckpointSummary = z.infer<typeof checkpointSummarySchema>;
+
+export const threadInspectorStateSchema = z
+  .object({
+    threadId: z.string().min(1),
+    isBlackholeRunning: z.boolean(),
+    enabled: z.boolean(),
+    enabledByDefault: z.boolean(),
+    activeMemory: z.boolean(),
+    pinned: z.string().nullable(),
+    brief: z.string().nullable(),
+    mechanicalFooter: z.string().nullable(),
+    checkpointCount: z.number().int().nonnegative(),
+    pendingCheckpoint: z.boolean(),
+    lastUsedTokens: z.number().int().nonnegative(),
+    lastCachedTokens: z.number().int().nonnegative(),
+    contextWindowTokens: z.number().int().nonnegative().nullable(),
+    autoCompactTokens: z.number().int().nonnegative().nullable(),
+    effectiveCeilingTokens: z.number().int().nonnegative().nullable(),
+    providerId: z.string().nullable(),
+    canRecoverOverflow: z.boolean(),
+    checkpoints: z.array(checkpointSummarySchema),
+  })
+  .strict();
+
+export type ThreadInspectorState = z.infer<typeof threadInspectorStateSchema>;
+
+export const appRpcContract = defineRpcContract({
+  getThreadState: {
+    input: z.object({ threadId: z.string().min(1) }).strict(),
+    output: threadInspectorStateSchema,
+    tags: ({ threadId }) => ["freehand:global", `freehand:thread:${threadId}`],
+  },
+  triggerCheckpoint: {
+    input: z
+      .object({
+        threadId: z.string().min(1),
+        recover: z.boolean().optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        ok: z.literal(true),
+        mode: z.enum(["warm_prompt", "overflow_recovery"]),
+        message: z.string(),
+      })
+      .strict(),
+  },
+  forgetWorkingMemory: {
+    input: z.object({ threadId: z.string().min(1) }).strict(),
+    output: z.object({ ok: z.literal(true) }).strict(),
+  },
+  setThreadEnabled: {
+    input: z
+      .object({
+        threadId: z.string().min(1),
+        enabled: z.boolean(),
+      })
+      .strict(),
+    output: z
+      .object({
+        ok: z.literal(true),
+        enabled: z.boolean(),
+      })
+      .strict(),
+  },
+});
+
+export function computeEffectiveCeilingTokens(
+  providerId: string | null,
+  contextWindowTokens: number | null,
+  autoCompactTokens: number | null,
+): number | null {
+  if (autoCompactTokens !== null && autoCompactTokens > 0) {
+    return autoCompactTokens;
+  }
+  if (providerId === "antigravity-plus") {
+    if (
+      contextWindowTokens !== null &&
+      contextWindowTokens > 0 &&
+      contextWindowTokens < ANTIGRAVITY_AUTO_COMPACT_CEILING
+    ) {
+      return contextWindowTokens;
+    }
+    return ANTIGRAVITY_AUTO_COMPACT_CEILING;
+  }
+  if (contextWindowTokens !== null && contextWindowTokens > 0) {
+    return contextWindowTokens;
+  }
+  return null;
+}
+
+export function formatCompactTokens(tokens: number): string {
+  if (tokens >= 1_000_000) {
+    const val = tokens / 1_000_000;
+    return `${val >= 10 ? val.toFixed(1) : val.toFixed(2).replace(/\.?0+$/, "")}M`;
+  }
+  if (tokens >= 1_000) {
+    const val = tokens / 1_000;
+    return `${val.toFixed(1).replace(/\.0$/, "")}k`;
+  }
+  return String(Math.max(0, Math.round(tokens)));
+}
+
+export function formatElapsedMinutes(elapsedMs: number): string {
+  const seconds = Math.max(0, elapsedMs) / 1_000;
+  if (seconds < 60) {
+    return `${Math.round(seconds)}s`;
+  }
+  return `${(seconds / 60).toFixed(1)}m`;
+}
+
+export function formatMeterLine(params: {
+  step: number;
+  usedTokens: number;
+  effectiveCeilingTokens: number;
+  modelContextWindow: number;
+  cachedInputTokens: number;
+  checkpointCount: number;
+  elapsedMs: number;
+}): string {
+  const usedStr = formatCompactTokens(params.usedTokens);
+  const ceiling = params.effectiveCeilingTokens;
+  const maxWin = params.modelContextWindow;
+  let ctxPart: string;
+  if (ceiling > 0 && maxWin > ceiling) {
+    ctxPart = `ctx ${usedStr} / ${formatCompactTokens(ceiling)} auto-compact (${formatCompactTokens(maxWin)} max)`;
+  } else if (ceiling > 0) {
+    const pct = Math.min(999, Math.round((params.usedTokens / ceiling) * 100));
+    ctxPart = `ctx ${usedStr} / ${formatCompactTokens(ceiling)} (${pct}%)`;
+  } else {
+    ctxPart = `ctx ${usedStr}`;
+  }
+
+  const cachePct =
+    params.usedTokens > 0
+      ? Math.min(
+          100,
+          Math.max(0, Math.round((params.cachedInputTokens / params.usedTokens) * 100)),
+        )
+      : 0;
+
+  return `[meter] step ${params.step} | ${ctxPart} | cached ${cachePct}% | CP #${params.checkpointCount} | ${formatElapsedMinutes(params.elapsedMs)}`;
+}
