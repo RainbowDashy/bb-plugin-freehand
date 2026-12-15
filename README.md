@@ -64,7 +64,7 @@ bb freehand hooks sync          # reconcile or `uninstall` CLI meter hooks acros
 
 ## Settings
 
-Configure in `Settings -> Installed plugins -> FreeHand` or with `bb plugin config freehand set <key> <value>`:
+Configure in `Settings -> Installed plugins -> FreeHand Memory` or with `bb plugin config freehand-memory set <key> <value>`:
 
 | Setting | Default | What it controls |
 | --- | --- | --- |

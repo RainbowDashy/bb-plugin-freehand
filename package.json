@@ -1,13 +1,24 @@
 {
-  "name": "bb-plugin-freehand",
-  "version": "0.1.0",
+  "name": "bb-plugin-freehand-memory",
+  "version": "0.2.0",
   "type": "module",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/RainbowDashy/bb-plugin-freehand.git"
   },
   "keywords": [
-    "bb-plugin"
+    "bb-plugin",
+    "checkpoints",
+    "working-memory",
+    "compaction",
+    "context-window",
+    "recall",
+    "fts5",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "pi"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
@@ -19,8 +30,8 @@
     "bbPluginSdk": ">=0.6.255"
   },
   "bb": {
-    "name": "FreeHand",
-    "description": "Factual mid-turn context meter, model-authored working-memory checkpoints, and lossless FTS5 recall.",
+    "name": "FreeHand Memory",
+    "description": "See live context usage mid-turn, let agents checkpoint working memory at clean phase boundaries, and search full pre-clear history.",
     "branding": {
       "icon": "./assets/freehand.svg"
     },
@@ -31,7 +42,13 @@
       "skills"
     ]
   },
-  "bbMarketplace": {},
+  "bbMarketplace": {
+    "category": "memory-and-context",
+    "secondaryCategories": [
+      "token-usage-and-limits",
+      "agents-and-providers"
+    ]
+  },
   "dependencies": {
     "@get-bb/plugin-sdk": "0.6.255",
     "@radix-ui/react-checkbox": "^1.4.2",
