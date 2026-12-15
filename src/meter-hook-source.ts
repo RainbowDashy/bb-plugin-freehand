@@ -1,18 +1,4 @@
-export const METER_HOOK_SOURCE = `#!/usr/bin/env node
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-
-const CHUNK_BYTES = 64 * 1024;
-const MAX_SCAN_BYTES = 512 * 1024;
-const STALE_MS = 24 * 3600 * 1000;
-const SPIKE_DELTA_TOKENS = 20_000;
-
-function writeJson(obj) {
-  process.stdout.write(JSON.stringify(obj) + "\\n");
-}
-
-function formatCompactTokens(tokens) {
+const SHARED_METER_RUNTIME_JS = `function formatCompactTokens(tokens) {
   if (tokens >= 1_000_000) {
     const val = tokens / 1_000_000;
     return (val >= 10 ? val.toFixed(1) : val.toFixed(2).replace(/\\.?0+$/, "")) + "M";
@@ -28,6 +14,12 @@ function formatElapsed(elapsedMs) {
   const seconds = Math.max(0, elapsedMs) / 1000;
   if (seconds < 60) return Math.round(seconds) + "s";
   return (seconds / 60).toFixed(1) + "m";
+}
+
+function computeCachePercent(cachedInputTokens, usedTokens) {
+  return usedTokens > 0
+    ? Math.min(100, Math.max(0, Math.round((cachedInputTokens / usedTokens) * 100)))
+    : 0;
 }
 
 function formatMeterLine({
@@ -57,10 +49,7 @@ function formatMeterLine({
     ctxPart = "ctx " + usedStr;
   }
 
-  const cachePct =
-    usedTokens > 0
-      ? Math.min(100, Math.max(0, Math.round((cachedInputTokens / usedTokens) * 100)))
-      : 0;
+  const cachePct = computeCachePercent(cachedInputTokens, usedTokens);
 
   return (
     "[meter] step " +
@@ -75,6 +64,66 @@ function formatMeterLine({
     formatElapsed(elapsedMs)
   );
 }
+
+function isSafeSessionKey(key) {
+  return (
+    typeof key === "string" &&
+    key.length > 0 &&
+    !key.includes("/") &&
+    !key.includes("\\\\") &&
+    !key.includes("..")
+  );
+}
+
+function readMeterState(meterPath, compactionGen) {
+  const fresh = {
+    lastBaseTokens: 0,
+    pendingDeltaTokens: 0,
+    lastEmittedTokens: 0,
+    stepCount: 0,
+    stepsSinceEmit: 0,
+    compactionGen,
+  };
+  try {
+    const raw = fs.readFileSync(meterPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.compactionGen === compactionGen) {
+      return {
+        lastBaseTokens: Number(parsed.lastBaseTokens ?? 0),
+        pendingDeltaTokens: Number(parsed.pendingDeltaTokens ?? 0),
+        lastEmittedTokens: Number(parsed.lastEmittedTokens ?? 0),
+        stepCount: Number(parsed.stepCount ?? 0),
+        stepsSinceEmit: Number(parsed.stepsSinceEmit ?? 0),
+        compactionGen,
+      };
+    }
+  } catch {
+    // Missing or unreadable meter state starts fresh.
+  }
+  return fresh;
+}
+
+function writeMeterState(meterPath, state) {
+  const tmpPath = meterPath + ".tmp." + process.pid + "." + Date.now();
+  fs.writeFileSync(tmpPath, JSON.stringify(state), { mode: 0o600 });
+  fs.renameSync(tmpPath, meterPath);
+}`;
+
+export const METER_HOOK_SOURCE = `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const CHUNK_BYTES = 64 * 1024;
+const MAX_SCAN_BYTES = 512 * 1024;
+const STALE_MS = 24 * 3600 * 1000;
+const SPIKE_DELTA_TOKENS = 20_000;
+
+function writeJson(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+
+${SHARED_METER_RUNTIME_JS}
 
 function scanJsonlBackward(filePath, visitor) {
   let fd;
@@ -235,40 +284,6 @@ function estimateClaudeTokens(transcriptPath, session) {
   return { base, trailingDelta, cached };
 }
 
-function readMeterState(meterPath, compactionGen) {
-  const fresh = {
-    lastBaseTokens: 0,
-    pendingDeltaTokens: 0,
-    lastEmittedTokens: 0,
-    stepCount: 0,
-    stepsSinceEmit: 0,
-    compactionGen,
-  };
-  try {
-    const raw = fs.readFileSync(meterPath, "utf8");
-    const parsed = JSON.parse(raw);
-    if (parsed && parsed.compactionGen === compactionGen) {
-      return {
-        lastBaseTokens: Number(parsed.lastBaseTokens ?? 0),
-        pendingDeltaTokens: Number(parsed.pendingDeltaTokens ?? 0),
-        lastEmittedTokens: Number(parsed.lastEmittedTokens ?? 0),
-        stepCount: Number(parsed.stepCount ?? 0),
-        stepsSinceEmit: Number(parsed.stepsSinceEmit ?? 0),
-        compactionGen,
-      };
-    }
-  } catch {
-    // Missing or unreadable meter state starts fresh.
-  }
-  return fresh;
-}
-
-function writeMeterState(meterPath, state) {
-  const tmpPath = meterPath + ".tmp." + process.pid;
-  fs.writeFileSync(tmpPath, JSON.stringify(state), { mode: 0o600 });
-  fs.renameSync(tmpPath, meterPath);
-}
-
 function main() {
   const rawInput = fs.readFileSync(0, "utf8").trim();
   if (!rawInput) {
@@ -278,20 +293,13 @@ function main() {
 
   const input = JSON.parse(rawInput);
 
-  // Subagent fast-exit.
   if (input.agent_id || input.parentConversationId) {
     writeJson({});
     return;
   }
 
   const sessionId = input.session_id ?? input.conversationId;
-  if (
-    typeof sessionId !== "string" ||
-    sessionId.length === 0 ||
-    sessionId.includes("/") ||
-    sessionId.includes("\\\\") ||
-    sessionId.includes("..")
-  ) {
+  if (!isSafeSessionKey(sessionId)) {
     writeJson({});
     return;
   }
@@ -511,79 +519,7 @@ const SESSIONS_DIR = ${JSON.stringify(sessionsDir)};
 const STALE_MS = 24 * 3600 * 1000;
 const SPIKE_DELTA_TOKENS = 20_000;
 
-function formatCompactTokens(tokens) {
-  if (tokens >= 1_000_000) {
-    const val = tokens / 1_000_000;
-    return (val >= 10 ? val.toFixed(1) : val.toFixed(2).replace(/\\.?0+$/, "")) + "M";
-  }
-  if (tokens >= 1_000) {
-    const val = tokens / 1_000;
-    return val.toFixed(1).replace(/\\.0$/, "") + "k";
-  }
-  return String(Math.max(0, Math.round(tokens)));
-}
-
-function formatElapsed(elapsedMs) {
-  const seconds = Math.max(0, elapsedMs) / 1000;
-  if (seconds < 60) return Math.round(seconds) + "s";
-  return (seconds / 60).toFixed(1) + "m";
-}
-
-function formatMeterLine({
-  step,
-  usedTokens,
-  effectiveCeilingTokens,
-  modelContextWindow,
-  cachedInputTokens,
-  checkpointCount,
-  elapsedMs,
-}) {
-  const usedStr = formatCompactTokens(usedTokens);
-  let ctxPart;
-  if (effectiveCeilingTokens > 0 && modelContextWindow > effectiveCeilingTokens) {
-    ctxPart =
-      "ctx " +
-      usedStr +
-      " / " +
-      formatCompactTokens(effectiveCeilingTokens) +
-      " auto-compact (" +
-      formatCompactTokens(modelContextWindow) +
-      " max)";
-  } else if (effectiveCeilingTokens > 0) {
-    const pct = Math.min(999, Math.round((usedTokens / effectiveCeilingTokens) * 100));
-    ctxPart = "ctx " + usedStr + " / " + formatCompactTokens(effectiveCeilingTokens) + " (" + pct + "%)";
-  } else {
-    ctxPart = "ctx " + usedStr;
-  }
-
-  const cachePct =
-    usedTokens > 0
-      ? Math.min(100, Math.max(0, Math.round((cachedInputTokens / usedTokens) * 100)))
-      : 0;
-
-  return (
-    "[meter] step " +
-    step +
-    " | " +
-    ctxPart +
-    " | cached " +
-    cachePct +
-    "% | CP #" +
-    checkpointCount +
-    " | " +
-    formatElapsed(elapsedMs)
-  );
-}
-
-function isSafeSessionKey(key) {
-  return (
-    typeof key === "string" &&
-    key.length > 0 &&
-    !key.includes("/") &&
-    !key.includes("\\\\") &&
-    !key.includes("..")
-  );
-}
+${SHARED_METER_RUNTIME_JS}
 
 function resolveTrackedSession(ctx) {
   const candidates = [];
@@ -667,40 +603,6 @@ function estimateContentTokens(content) {
   return Math.ceil(chars / 4);
 }
 
-function readMeterState(meterPath, compactionGen) {
-  const fresh = {
-    lastBaseTokens: 0,
-    pendingDeltaTokens: 0,
-    lastEmittedTokens: 0,
-    stepCount: 0,
-    stepsSinceEmit: 0,
-    compactionGen,
-  };
-  try {
-    const raw = fs.readFileSync(meterPath, "utf8");
-    const parsed = JSON.parse(raw);
-    if (parsed && parsed.compactionGen === compactionGen) {
-      return {
-        lastBaseTokens: Number(parsed.lastBaseTokens ?? 0),
-        pendingDeltaTokens: Number(parsed.pendingDeltaTokens ?? 0),
-        lastEmittedTokens: Number(parsed.lastEmittedTokens ?? 0),
-        stepCount: Number(parsed.stepCount ?? 0),
-        stepsSinceEmit: Number(parsed.stepsSinceEmit ?? 0),
-        compactionGen,
-      };
-    }
-  } catch {}
-  return fresh;
-}
-
-function writeMeterState(meterPath, state) {
-  try {
-    const tmpPath = meterPath + ".tmp." + process.pid;
-    fs.writeFileSync(tmpPath, JSON.stringify(state), { mode: 0o600 });
-    fs.renameSync(tmpPath, meterPath);
-  } catch {}
-}
-
 export default function bbFreehandMeterExtension(pi) {
   if (!pi || typeof pi.on !== "function") return;
 
@@ -708,132 +610,126 @@ export default function bbFreehandMeterExtension(pi) {
   let lastCountedTurnSeq = -1;
   let agentStartedAtMs = 0;
 
-  try {
-    pi.on("agent_start", () => {
-      agentStartedAtMs = Date.now();
-    });
-  } catch {}
+  pi.on("agent_start", () => {
+    agentStartedAtMs = Date.now();
+  });
 
-  try {
-    pi.on("turn_start", () => {
-      activeTurnSeq += 1;
-    });
-  } catch {}
+  pi.on("turn_start", () => {
+    activeTurnSeq += 1;
+  });
 
-  try {
-    pi.on("tool_result", (event, ctx) => {
-      try {
-        if (!event || event.parentToolCallId) return undefined;
-        const toolName = String(event.toolName ?? "");
-        if (
-          toolName === "freehand_checkpoint" ||
-          toolName.endsWith("__freehand_checkpoint") ||
-          toolName.endsWith("_freehand_checkpoint")
-        ) {
-          return undefined;
-        }
-
-        const tracked = resolveTrackedSession(ctx);
-        if (!tracked) return undefined;
-
-        const { sessionKey, session } = tracked;
-        const cu = ctx?.getContextUsage?.();
-        const branchUsage = extractLatestBranchUsage(ctx);
-
-        const cuTokens =
-          typeof cu?.tokens === "number" && Number.isFinite(cu.tokens) && cu.tokens > 0
-            ? cu.tokens
-            : null;
-        const baseTokens =
-          cuTokens ??
-          branchUsage?.total ??
-          Number(session.usedTokens ?? 0);
-        const cachedTokens =
-          branchUsage?.cacheRead ??
-          Number(session.cachedInputTokens ?? 0);
-        const resultDelta = estimateContentTokens(event.content);
-
-        const interval = Math.max(1, Math.min(50, Number(session.meterStepInterval ?? 5)));
-        const compactionGen = Number(session.compactionGen ?? 0);
-        const meterPath = path.join(SESSIONS_DIR, sessionKey + ".meter.json");
-        const meterState = readMeterState(meterPath, compactionGen);
-
-        const isNewStep =
-          (activeTurnSeq > 0 && activeTurnSeq !== lastCountedTurnSeq) ||
-          (activeTurnSeq === 0 && baseTokens !== meterState.lastBaseTokens);
-
-        if (isNewStep) {
-          lastCountedTurnSeq = activeTurnSeq;
-          meterState.lastBaseTokens = baseTokens;
-          meterState.pendingDeltaTokens = resultDelta;
-          meterState.stepCount += 1;
-          meterState.stepsSinceEmit += 1;
-        } else if (baseTokens > meterState.lastBaseTokens) {
-          meterState.lastBaseTokens = baseTokens;
-          meterState.pendingDeltaTokens = resultDelta;
-        } else {
-          meterState.pendingDeltaTokens += resultDelta;
-        }
-
-        const estUsedTokens = meterState.lastBaseTokens + meterState.pendingDeltaTokens;
-        if (estUsedTokens <= 0) {
-          writeMeterState(meterPath, meterState);
-          return undefined;
-        }
-
-        const shouldEmit =
-          meterState.stepsSinceEmit >= interval ||
-          estUsedTokens - meterState.lastEmittedTokens >= SPIKE_DELTA_TOKENS;
-
-        if (!shouldEmit) {
-          writeMeterState(meterPath, meterState);
-          return undefined;
-        }
-
-        meterState.stepsSinceEmit = 0;
-        meterState.lastEmittedTokens = estUsedTokens;
-        writeMeterState(meterPath, meterState);
-
-        const liveWin =
-          typeof cu?.contextWindow === "number" && cu.contextWindow > 0
-            ? cu.contextWindow
-            : Number(session.modelContextWindow ?? 0);
-        const configuredCeiling = Number(session.effectiveCeilingTokens ?? 0);
-        const effectiveCeilingTokens = configuredCeiling > 0 ? configuredCeiling : liveWin;
-        const modelContextWindow = liveWin > 0 ? liveWin : effectiveCeilingTokens;
-
-        const startedAt =
-          typeof session.turnStartedAtMs === "number" && session.turnStartedAtMs > 0
-            ? session.turnStartedAtMs
-            : agentStartedAtMs;
-        const elapsedMs = startedAt > 0 ? Date.now() - startedAt : 0;
-
-        const meterLine = formatMeterLine({
-          step: Math.max(1, meterState.stepCount),
-          usedTokens: estUsedTokens,
-          effectiveCeilingTokens,
-          modelContextWindow,
-          cachedInputTokens: cachedTokens,
-          checkpointCount: Number(session.checkpointCount ?? 0),
-          elapsedMs,
-        });
-
-        const nextContent = Array.isArray(event.content)
-          ? [...event.content, { type: "text", text: meterLine }]
-          : [{ type: "text", text: meterLine }];
-
-        if (event.structuredContent !== undefined) {
-          return {
-            content: nextContent,
-            structuredContent: event.structuredContent,
-          };
-        }
-        return { content: nextContent };
-      } catch {
+  pi.on("tool_result", (event, ctx) => {
+    try {
+      if (!event || event.parentToolCallId) return undefined;
+      const toolName = String(event.toolName ?? "");
+      if (
+        toolName === "freehand_checkpoint" ||
+        toolName.endsWith("__freehand_checkpoint") ||
+        toolName.endsWith("_freehand_checkpoint")
+      ) {
         return undefined;
       }
-    });
-  } catch {}
+
+      const tracked = resolveTrackedSession(ctx);
+      if (!tracked) return undefined;
+
+      const { sessionKey, session } = tracked;
+      const cu = ctx?.getContextUsage?.();
+      const branchUsage = extractLatestBranchUsage(ctx);
+
+      const cuTokens =
+        typeof cu?.tokens === "number" && Number.isFinite(cu.tokens) && cu.tokens > 0
+          ? cu.tokens
+          : null;
+      const baseTokens =
+        cuTokens ??
+        branchUsage?.total ??
+        Number(session.usedTokens ?? 0);
+      const cachedTokens =
+        branchUsage?.cacheRead ??
+        Number(session.cachedInputTokens ?? 0);
+      const resultDelta = estimateContentTokens(event.content);
+
+      const interval = Math.max(1, Math.min(50, Number(session.meterStepInterval ?? 5)));
+      const compactionGen = Number(session.compactionGen ?? 0);
+      const meterPath = path.join(SESSIONS_DIR, sessionKey + ".meter.json");
+      const meterState = readMeterState(meterPath, compactionGen);
+
+      const isNewStep =
+        (activeTurnSeq > 0 && activeTurnSeq !== lastCountedTurnSeq) ||
+        (activeTurnSeq === 0 && baseTokens !== meterState.lastBaseTokens);
+
+      if (isNewStep) {
+        lastCountedTurnSeq = activeTurnSeq;
+        meterState.lastBaseTokens = baseTokens;
+        meterState.pendingDeltaTokens = resultDelta;
+        meterState.stepCount += 1;
+        meterState.stepsSinceEmit += 1;
+      } else if (baseTokens > meterState.lastBaseTokens) {
+        meterState.lastBaseTokens = baseTokens;
+        meterState.pendingDeltaTokens = resultDelta;
+      } else {
+        meterState.pendingDeltaTokens += resultDelta;
+      }
+
+      const estUsedTokens = meterState.lastBaseTokens + meterState.pendingDeltaTokens;
+      if (estUsedTokens <= 0) {
+        writeMeterState(meterPath, meterState);
+        return undefined;
+      }
+
+      const shouldEmit =
+        meterState.stepsSinceEmit >= interval ||
+        estUsedTokens - meterState.lastEmittedTokens >= SPIKE_DELTA_TOKENS;
+
+      if (!shouldEmit) {
+        writeMeterState(meterPath, meterState);
+        return undefined;
+      }
+
+      meterState.stepsSinceEmit = 0;
+      meterState.lastEmittedTokens = estUsedTokens;
+      writeMeterState(meterPath, meterState);
+
+      const liveWin =
+        typeof cu?.contextWindow === "number" && cu.contextWindow > 0
+          ? cu.contextWindow
+          : Number(session.modelContextWindow ?? 0);
+      const configuredCeiling = Number(session.effectiveCeilingTokens ?? 0);
+      const effectiveCeilingTokens = configuredCeiling > 0 ? configuredCeiling : liveWin;
+      const modelContextWindow = liveWin > 0 ? liveWin : effectiveCeilingTokens;
+
+      const startedAt =
+        typeof session.turnStartedAtMs === "number" && session.turnStartedAtMs > 0
+          ? session.turnStartedAtMs
+          : agentStartedAtMs;
+      const elapsedMs = startedAt > 0 ? Date.now() - startedAt : 0;
+
+      const meterLine = formatMeterLine({
+        step: Math.max(1, meterState.stepCount),
+        usedTokens: estUsedTokens,
+        effectiveCeilingTokens,
+        modelContextWindow,
+        cachedInputTokens: cachedTokens,
+        checkpointCount: Number(session.checkpointCount ?? 0),
+        elapsedMs,
+      });
+
+      const nextContent = Array.isArray(event.content)
+        ? [...event.content, { type: "text", text: meterLine }]
+        : [{ type: "text", text: meterLine }];
+
+      if (event.structuredContent !== undefined) {
+        return {
+          content: nextContent,
+          structuredContent: event.structuredContent,
+        };
+      }
+      return { content: nextContent };
+    } catch {
+      return undefined;
+    }
+  });
 }
 `;
 }

@@ -322,4 +322,22 @@ describe("recall FTS5 store, sanitization, and footer compiler", () => {
     });
     expect(Buffer.byteLength(oversized, "utf8")).toBeLessThanOrEqual(MAX_INSTRUCTIONS_BYTES);
   });
+
+  it("truncates multi-byte emoji instructions within 16 KiB without splitting UTF-16 surrogate pairs", () => {
+    const loneSurrogateRe =
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+    for (const prefix of ["", "x", "xx", "xxx"]) {
+      const res = buildConfiguredInstructions({
+        includeContract: false,
+        activeMemory: true,
+        checkpointCount: 1,
+        pinned: null,
+        brief: `${prefix}${"🚀".repeat(5_000)}`,
+        mechanicalFooter: null,
+      });
+      expect(Buffer.byteLength(res, "utf8")).toBeLessThanOrEqual(MAX_INSTRUCTIONS_BYTES);
+      expect(loneSurrogateRe.test(res)).toBe(false);
+    }
+  });
 });

@@ -219,6 +219,14 @@ export function formatElapsedMinutes(elapsedMs: number): string {
   return `${(seconds / 60).toFixed(1)}m`;
 }
 
+export function computeCachePercent(
+  cachedTokens: number,
+  usedTokens: number,
+): number {
+  if (usedTokens <= 0) return 0;
+  return Math.min(100, Math.max(0, Math.round((cachedTokens / usedTokens) * 100)));
+}
+
 export function formatMeterLine(params: {
   step: number;
   usedTokens: number;
@@ -241,13 +249,10 @@ export function formatMeterLine(params: {
     ctxPart = `ctx ${usedStr}`;
   }
 
-  const cachePct =
-    params.usedTokens > 0
-      ? Math.min(
-          100,
-          Math.max(0, Math.round((params.cachedInputTokens / params.usedTokens) * 100)),
-        )
-      : 0;
+  const cachePct = computeCachePercent(
+    params.cachedInputTokens,
+    params.usedTokens,
+  );
 
   return `[meter] step ${params.step} | ${ctxPart} | cached ${cachePct}% | CP #${params.checkpointCount} | ${formatElapsedMinutes(params.elapsedMs)}`;
 }

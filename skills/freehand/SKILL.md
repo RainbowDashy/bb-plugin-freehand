@@ -5,29 +5,29 @@ description: "Inspect FreeHand context usage, stage or trigger working-memory ch
 
 # FreeHand
 
-FreeHand gives threads factual mid-turn context proprioception (`[meter]`), model-owned context boundaries (`freehand_checkpoint`), and lossless FTS5 recall across cleared sessions (`freehand_recall`).
+FreeHand gives threads live mid-turn token and cache usage (`[meter]`), explicit context boundaries (`freehand_checkpoint`), and lossless FTS5 recall across cleared sessions (`freehand_recall`).
 
-## Agent Tools
+## Agent tools
 
 - `freehand_checkpoint({ brief, pinned?, next_step? })`: Stage working memory to carry into a fresh session. After staging, finish the turn with a short status line and make no further tool calls; BB clears the live session once the turn goes idle. Omit `next_step` to wait for the user, or supply `next_step` to auto-start the next phase (requires at least 20,000 tokens or 4 tool calls since the last clear, capped at `maxAutoCheckpoints` unattended hops).
 - `freehand_recall({ query, offset? })`: Search or inspect pre-checkpoint history verbatim.
-  - `#142` or `#140..150` — read exact event sequence(s).
-  - `checkpoint` or `checkpoint:2` — list checkpoints or read Checkpoint #2 in full.
-  - `mode:touched [path]` — list files modified in this thread (optionally filtered by path substring).
-  - `mode:diff <terms>` — search unified diffs and file-change entries.
-  - `/regex/` — regular-expression scan across indexed entries.
-  - Free-text terms — BM25-ranked SQLite FTS5 search.
+  - `#142` or `#140..150`: read exact event sequence(s).
+  - `checkpoint` or `checkpoint:2`: list checkpoints or read Checkpoint #2 in full.
+  - `mode:touched [path]`: list files modified in this thread (optionally filtered by path substring).
+  - `mode:diff <terms>`: search unified diffs and file-change entries.
+  - `/regex/`: regular-expression scan across indexed entries.
+  - Free-text terms: BM25-ranked SQLite FTS5 search.
 
-## CLI Commands (`bb freehand`)
+## CLI commands (`bb freehand`)
 
-- `bb freehand status [thread] [--json]` *(alias `bb freehand meter`)* — Show context usage, effective ceiling, cache %, active `CP #`, connected host hook status, and Blackhole coexistence state.
-- `bb freehand checkpoint [thread] [--recover]` — Send a one-turn warm checkpoint prompt to an `idle` thread, or run immediate mechanical overflow recovery with `--recover`.
-- `bb freehand brief [thread] [--reset]` — Print the active `pinned` + `brief` + mechanical footer, or drop active working memory with `--reset` (preserving the recall archive).
-- `bb freehand recall <query> [--thread <id>] [--offset <n>]` — Query the thread's recall archive from the terminal.
-- `bb freehand hooks [sync|uninstall]` — Explicitly reconcile or remove `agy`, `claude-code`, `codex`, `pi`, and `omp` mid-turn meter hooks across connected hosts.
+- `bb freehand status [thread] [--json]` (alias `bb freehand meter`): Show context usage, effective ceiling, cache %, active `CP #`, connected host hook status, and Blackhole coexistence state.
+- `bb freehand checkpoint [thread] [--recover]`: Send a one-turn warm checkpoint prompt to an `idle` thread, or run immediate mechanical overflow recovery with `--recover`.
+- `bb freehand brief [thread] [--reset]`: Print the active `pinned` + `brief` + mechanical footer, or drop active working memory with `--reset` (preserving the recall archive).
+- `bb freehand recall <query> [--thread <id>] [--offset <n>]`: Query the thread's recall archive from the terminal.
+- `bb freehand hooks [sync|uninstall]`: Reconcile or remove `agy`, `claude-code`, `codex`, `pi`, and `omp` mid-turn meter hooks across connected hosts.
 
-## Operating Notes
+## Operating notes
 
-- **Mutual exclusion with `blackhole`:** FreeHand automatically stands down whenever `blackhole` is enabled. Disable `blackhole` to activate FreeHand.
-- **Manual clear (`bb thread clear`):** Drops active working memory while retaining prior checkpoints and history in `freehand_recall`.
-- **Small models & side chats:** Side chats and small/fast models (`haiku`, `flash`, `mini`, `luna`, unless `allowSmallModels` is enabled) receive read-only working memory and `freehand_recall` only.
+- **Mutual exclusion with `blackhole`.** FreeHand stands down whenever `blackhole` is enabled. Disable `blackhole` to activate FreeHand.
+- **Manual clear (`bb thread clear`).** Drops active working memory while retaining prior checkpoints and history in `freehand_recall`.
+- **Small models and side chats.** Side chats and small/fast models (`haiku`, `flash`, `mini`, `luna`, unless `allowSmallModels` is enabled) receive read-only working memory and `freehand_recall` only.

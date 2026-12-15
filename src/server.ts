@@ -10,6 +10,7 @@ import type Database from "better-sqlite3";
 import { z } from "zod";
 import {
   appRpcContract,
+  computeCachePercent,
   computeEffectiveCeilingTokens,
   formatCompactTokens,
   formatMeterLine,
@@ -37,6 +38,7 @@ type ThreadDto = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
 const SMALL_MODEL_RE = /(?:^|[^a-z0-9])(haiku|flash|luna|mini)(?:$|[^a-z0-9]|_)/i;
 const MIN_AUTO_CONTINUE_TOKENS = 20_000;
 const MIN_AUTO_CONTINUE_TOOL_CALLS = 4;
+const CACHE_TTL_MS = 30_000;
 
 const WARM_CHECKPOINT_PROMPT = [
   "The user requested a FreeHand working-memory checkpoint now.",
@@ -141,6 +143,45 @@ function createKeyedMutex() {
   };
 }
 
+function clearStagedCheckpoint(db: Database.Database, threadId: string): void {
+  db.prepare(
+    `UPDATE thread_state
+     SET pending_checkpoint = 0,
+         warm_checkpoint_requested = 0,
+         staged_pinned = NULL,
+         staged_brief = NULL,
+         staged_next_step = NULL,
+         staged_paused_next_step = NULL,
+         staged_at_seq = NULL,
+         updated_at_ms = ?
+     WHERE thread_id = ?`,
+  ).run(Date.now(), threadId);
+}
+
+async function listThreadEventsAfter(
+  bb: BbPluginApi,
+  threadId: string,
+  afterSeq: number,
+): Promise<ThreadEventRow[]> {
+  const events: ThreadEventRow[] = [];
+  let cursor = afterSeq;
+  while (true) {
+    const page = await bb.sdk.threads.events.list({
+      threadId,
+      afterSeq: cursor,
+      order: "asc",
+      limit: 100,
+    });
+    if (page.length === 0) break;
+    events.push(...page);
+    const lastSeq = page[page.length - 1]!.seq;
+    if (lastSeq <= cursor) break;
+    cursor = lastSeq;
+    if (page.length < 100) break;
+  }
+  return events;
+}
+
 function getThreadState(db: Database.Database, threadId: string): ThreadStateRow | undefined {
   return db
     .prepare(`SELECT * FROM thread_state WHERE thread_id = ?`)
@@ -224,7 +265,18 @@ export default async function plugin(bb: BbPluginApi) {
 
   const hostClient = bb.hosts.experimental_client({ contract: hostContract });
   const withThreadLock = createKeyedMutex();
-  const envCache = new Map<string, { path: string | null; hostId: string | null }>();
+  const envCache = new Map<
+    string,
+    { path: string | null; hostId: string | null; expiresAtMs: number }
+  >();
+  let envProfileDirsCache: {
+    gemini: string[];
+    claude: string[];
+    codex: string[];
+    pi: string[];
+    omp: string[];
+    expiresAtMs: number;
+  } | null = null;
   const sdkUnsubscribers: Array<() => void> = [];
 
   function ensureThreadStateRow(params: {
@@ -380,29 +432,17 @@ export default async function plugin(bb: BbPluginApi) {
     return info.changes > 0;
   }
 
-  async function resolveProfileDirsForHost(hostId: string): Promise<{
-    geminiDirs: string[];
-    claudeDirs: string[];
-    codexHomes: string[];
-    piAgentDirs: string[];
-    ompAgentDirs: string[];
-  }> {
-    const gemini = new Set<string>(["~/.gemini"]);
-    const claude = new Set<string>(["~/.claude"]);
-    const codex = new Set<string>(["~/.codex"]);
-    const pi = new Set<string>(["~/.pi/agent"]);
-    const omp = new Set<string>(["~/.omp/agent"]);
-
-    const stored = db
-      .prepare(`SELECT kind, dir_path FROM host_profile_dirs WHERE host_id = ?`)
-      .all(hostId) as Array<{ kind: string; dir_path: string }>;
-    for (const row of stored) {
-      if (row.kind === "gemini") gemini.add(row.dir_path);
-      else if (row.kind === "claude") claude.add(row.dir_path);
-      else if (row.kind === "codex") codex.add(row.dir_path);
-      else if (row.kind === "pi") pi.add(row.dir_path);
-      else if (row.kind === "omp") omp.add(row.dir_path);
+  async function getScannedEnvProfileDirs() {
+    const now = Date.now();
+    if (envProfileDirsCache && envProfileDirsCache.expiresAtMs > now) {
+      return envProfileDirsCache;
     }
+
+    const gemini = new Set<string>();
+    const claude = new Set<string>();
+    const codex = new Set<string>();
+    const pi = new Set<string>();
+    const omp = new Set<string>();
 
     const collectVars = (
       vars: ReadonlyArray<{ name: string; value: string | null }> | undefined,
@@ -428,8 +468,10 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       const sysEnv = await bb.sdk.system.machineEnvironment();
       collectVars(sysEnv.variables);
-    } catch {
-      // Optional when server has no machine environment configured or in minimal test harness.
+    } catch (err) {
+      bb.log.debug(
+        `Skipping system machineEnvironment scan: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
 
     try {
@@ -439,13 +481,59 @@ export default async function plugin(bb: BbPluginApi) {
           const projEnv = await bb.sdk.projects.machineEnvironment({ projectId: proj.id });
           collectVars(projEnv.variables);
           collectVars(projEnv.inheritedVariables);
-        } catch {
-          // Ignore individual project env read failures.
+        } catch (err) {
+          bb.log.debug(
+            `Skipping project ${proj.id} machineEnvironment scan: ${err instanceof Error ? err.message : String(err)}`,
+          );
         }
       }
-    } catch {
-      // Ignore if projects.list is unavailable.
+    } catch (err) {
+      bb.log.debug(
+        `Skipping projects.list scan: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
+
+    envProfileDirsCache = {
+      gemini: Array.from(gemini),
+      claude: Array.from(claude),
+      codex: Array.from(codex),
+      pi: Array.from(pi),
+      omp: Array.from(omp),
+      expiresAtMs: now + CACHE_TTL_MS,
+    };
+    return envProfileDirsCache;
+  }
+
+  async function resolveProfileDirsForHost(hostId: string): Promise<{
+    geminiDirs: string[];
+    claudeDirs: string[];
+    codexHomes: string[];
+    piAgentDirs: string[];
+    ompAgentDirs: string[];
+  }> {
+    const gemini = new Set<string>(["~/.gemini"]);
+    const claude = new Set<string>(["~/.claude"]);
+    const codex = new Set<string>(["~/.codex"]);
+    const pi = new Set<string>(["~/.pi/agent"]);
+    const omp = new Set<string>(["~/.omp/agent"]);
+
+    const stored = db
+      .prepare(`SELECT kind, dir_path FROM host_profile_dirs WHERE host_id = ?`)
+      .all(hostId) as Array<{ kind: string; dir_path: string }>;
+    for (const row of stored) {
+      if (row.kind === "gemini") gemini.add(row.dir_path);
+      else if (row.kind === "claude") claude.add(row.dir_path);
+      else if (row.kind === "codex") codex.add(row.dir_path);
+      else if (row.kind === "pi") pi.add(row.dir_path);
+      else if (row.kind === "omp") omp.add(row.dir_path);
+    }
+
+    const scanned = await getScannedEnvProfileDirs();
+    for (const dir of scanned.gemini) gemini.add(dir);
+    for (const dir of scanned.claude) claude.add(dir);
+    for (const dir of scanned.codex) codex.add(dir);
+    for (const dir of scanned.pi) pi.add(dir);
+    for (const dir of scanned.omp) omp.add(dir);
 
     return {
       geminiDirs: Array.from(gemini),
@@ -500,14 +588,20 @@ export default async function plugin(bb: BbPluginApi) {
     environmentId: string | null,
   ): Promise<{ path: string | null; hostId: string | null }> {
     if (!environmentId) return { path: null, hostId: null };
+    const now = Date.now();
     const cached = envCache.get(environmentId);
-    if (cached) return cached;
+    if (cached && cached.expiresAtMs > now) {
+      return { path: cached.path, hostId: cached.hostId };
+    }
     try {
       const env = await bb.sdk.environments.get({ environmentId });
       const info = { path: env.path ?? null, hostId: env.hostId ?? null };
-      envCache.set(environmentId, info);
+      envCache.set(environmentId, { ...info, expiresAtMs: now + CACHE_TTL_MS });
       return info;
-    } catch {
+    } catch (err) {
+      bb.log.debug(
+        `Failed to resolve environment ${environmentId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
       return { path: null, hostId: null };
     }
   }
@@ -569,8 +663,10 @@ export default async function plugin(bb: BbPluginApi) {
     if (!thread && (!state || !state.host_id || !state.provider_id)) {
       try {
         thread = await bb.sdk.threads.get({ threadId });
-      } catch {
-        // Proceed with existing state if thread lookup fails.
+      } catch (err) {
+        bb.log.debug(
+          `Thread lookup failed during sync for ${threadId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
 
@@ -592,27 +688,13 @@ export default async function plugin(bb: BbPluginApi) {
       });
     }
 
-    const allNew: ThreadEventRow[] = [];
-    let cursor = state.last_indexed_seq;
-
-    while (true) {
-      const page = await bb.sdk.threads.events.list({
-        threadId,
-        afterSeq: cursor,
-        order: "asc",
-        limit: 100,
-      });
-      if (page.length === 0) break;
-      allNew.push(...page);
-      const lastSeq = page[page.length - 1]!.seq;
-      if (lastSeq <= cursor) break;
-      cursor = lastSeq;
-      if (page.length < 100) break;
-    }
+    const allNew = await listThreadEventsAfter(bb, threadId, state.last_indexed_seq);
 
     if (allNew.length === 0) {
       return { state, newEvents: [] };
     }
+
+    const cursor = Math.max(state.last_indexed_seq, allNew[allNew.length - 1]!.seq);
 
     indexThreadEvents(db, allNew, envInfo.path);
 
@@ -947,6 +1029,7 @@ export default async function plugin(bb: BbPluginApi) {
              checkpoint_count = ?,
              applied_at_clear_seq = ?,
              last_indexed_seq = MAX(last_indexed_seq, ?),
+             warm_checkpoint_requested = 0,
              pending_checkpoint = 0,
              staged_pinned = NULL,
              staged_brief = NULL,
@@ -1036,8 +1119,10 @@ export default async function plugin(bb: BbPluginApi) {
       ) {
         threadMetaEnabled = meta.metadata.enabled;
       }
-    } catch {
-      // Fall back to local row or default when metadata is unavailable.
+    } catch (err) {
+      bb.log.debug(
+        `Plugin metadata lookup failed for ${threadId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
 
     try {
@@ -1053,8 +1138,10 @@ export default async function plugin(bb: BbPluginApi) {
           enabled: threadMetaEnabled,
         });
       }
-    } catch {
-      // Thread may not exist in minimal harness tests.
+    } catch (err) {
+      bb.log.debug(
+        `Thread lookup failed for ${threadId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
 
     const enabled =
@@ -1150,6 +1237,7 @@ export default async function plugin(bb: BbPluginApi) {
            pinned = NULL,
            brief = NULL,
            mechanical_footer = NULL,
+           warm_checkpoint_requested = 0,
            pending_checkpoint = 0,
            staged_pinned = NULL,
            staged_brief = NULL,
@@ -1162,9 +1250,8 @@ export default async function plugin(bb: BbPluginApi) {
     bb.rpc.experimental_invalidate([`freehand:thread:${threadId}`]);
   }
 
-  // --- Agent Tools ---
-
-  bb.agents.registerTool({
+  function registerAgentTools(): void {
+    bb.agents.registerTool({
     name: "freehand_checkpoint",
     description:
       "Save working memory (pinned + brief), clear the live context at turn end, and optionally auto-start next_step in a fresh session.",
@@ -1312,10 +1399,10 @@ export default async function plugin(bb: BbPluginApi) {
       return `${output}${meterSuffix}`;
     },
   });
+  }
 
-  // --- Synchronous Session Configuration ---
-
-  bb.agents.configure((ctx) => {
+  function registerSessionConfiguration(): void {
+    bb.agents.configure((ctx) => {
     if (isBlackholeRunning) {
       return { tools: [], skills: [] };
     }
@@ -1394,10 +1481,10 @@ export default async function plugin(bb: BbPluginApi) {
       instructions,
     };
   });
+  }
 
-  // --- Dispatch Hook ---
-
-  bb.experimental_hooks.on("message.dispatch", (ctx) => {
+  function registerDispatchHook(): void {
+    bb.experimental_hooks.on("message.dispatch", (ctx) => {
     if (isBlackholeRunning) {
       return { action: "proceed" };
     }
@@ -1423,10 +1510,10 @@ export default async function plugin(bb: BbPluginApi) {
 
     return { action: "proceed" };
   });
+  }
 
-  // --- Lifecycle Events ---
-
-  bb.events.on("experimental_thread.events", async ({ thread }) => {
+  function registerLifecycleEvents(): void {
+    bb.events.on("experimental_thread.events", async ({ thread }) => {
     if (isBlackholeRunning) return;
     await withThreadLock(thread.id, async () => {
       await syncThreadEvents(thread.id, thread);
@@ -1437,7 +1524,8 @@ export default async function plugin(bb: BbPluginApi) {
     if (isBlackholeRunning) return;
 
     await withThreadLock(thread.id, async () => {
-      const { state: syncedState } = await syncThreadEvents(thread.id, thread);
+      const preSyncLastIndexedSeq = getThreadState(db, thread.id)?.last_indexed_seq ?? 0;
+      const { state: syncedState, newEvents } = await syncThreadEvents(thread.id, thread);
 
       db.prepare(
         `UPDATE thread_state
@@ -1460,23 +1548,10 @@ export default async function plugin(bb: BbPluginApi) {
 
       const stagedAtSeq = state.staged_at_seq ?? 0;
 
-      // Inspect post-stage events for user "Send now" steer or Stop interruption.
-      const postStageEvents: ThreadEventRow[] = [];
-      let cursor = stagedAtSeq;
-      while (true) {
-        const page = await bb.sdk.threads.events.list({
-          threadId: thread.id,
-          afterSeq: cursor,
-          order: "asc",
-          limit: 100,
-        });
-        if (page.length === 0) break;
-        postStageEvents.push(...page);
-        const lastSeq = page[page.length - 1]!.seq;
-        if (lastSeq <= cursor) break;
-        cursor = lastSeq;
-        if (page.length < 100) break;
-      }
+      const postStageEvents =
+        stagedAtSeq >= preSyncLastIndexedSeq
+          ? newEvents.filter((ev) => ev.seq > stagedAtSeq)
+          : await listThreadEventsAfter(bb, thread.id, stagedAtSeq);
 
       const hasPostStageSteer = postStageEvents.some(
         (ev) => ev.type === "turn/input/accepted",
@@ -1493,25 +1568,15 @@ export default async function plugin(bb: BbPluginApi) {
       );
 
       if (hasPostStageSteer || hasPostStageInterrupt || hasActiveBg) {
-        db.prepare(
-          `UPDATE thread_state
-           SET pending_checkpoint = 0,
-               warm_checkpoint_requested = 0,
-               staged_pinned = NULL,
-               staged_brief = NULL,
-               staged_next_step = NULL,
-               staged_paused_next_step = NULL,
-               staged_at_seq = NULL,
-               updated_at_ms = ?
-           WHERE thread_id = ?`,
-        ).run(Date.now(), thread.id);
+        clearStagedCheckpoint(db, thread.id);
         await bb.experimental_hooks.recheck("message.dispatch");
         bb.rpc.experimental_invalidate([`freehand:thread:${thread.id}`]);
         return;
       }
 
       const tokensBefore = state.last_used_tokens;
-      const idleSeq = Math.max(state.last_indexed_seq, cursor);
+      const maxPostStageSeq = postStageEvents[postStageEvents.length - 1]?.seq ?? stagedAtSeq;
+      const idleSeq = Math.max(state.last_indexed_seq, maxPostStageSeq);
       const lastAssistantRow = db
         .prepare(
           `SELECT seq FROM recall_entries
@@ -1651,18 +1716,7 @@ export default async function plugin(bb: BbPluginApi) {
         await withThreadLock(event.thread.id, async () => {
           const state = getThreadState(db, event.thread.id);
           if (!state || state.pending_checkpoint !== 1) return;
-          db.prepare(
-            `UPDATE thread_state
-             SET pending_checkpoint = 0,
-                 warm_checkpoint_requested = 0,
-                 staged_pinned = NULL,
-                 staged_brief = NULL,
-                 staged_next_step = NULL,
-                 staged_paused_next_step = NULL,
-                 staged_at_seq = NULL,
-                 updated_at_ms = ?
-             WHERE thread_id = ?`,
-          ).run(Date.now(), event.thread.id);
+          clearStagedCheckpoint(db, event.thread.id);
           await bb.experimental_hooks.recheck("message.dispatch");
           bb.rpc.experimental_invalidate([`freehand:thread:${event.thread.id}`]);
         });
@@ -1731,17 +1785,20 @@ export default async function plugin(bb: BbPluginApi) {
             { providerThreadId: state.root_provider_thread_id },
             { hostId: state.host_id },
           )
-          .catch(() => {
+          .catch((err) => {
             // Offline hosts are swept by the 7-day TTL pass during syncHooks.
+            bb.log.debug(
+              `deleteSession skipped for ${thread.id}: ${err instanceof Error ? err.message : String(err)}`,
+            );
           });
       }
       bb.rpc.experimental_invalidate([`freehand:thread:${thread.id}`]);
     });
   });
+  }
 
-  // --- App RPC ---
-
-  bb.rpc.register(appRpcContract, {
+  function registerAppRpc(): void {
+    bb.rpc.register(appRpcContract, {
     async getThreadState({ threadId }) {
       return buildThreadInspectorState(threadId);
     },
@@ -1772,10 +1829,10 @@ export default async function plugin(bb: BbPluginApi) {
       return { ok: true as const, enabled };
     },
   });
+  }
 
-  // --- CLI ---
-
-  bb.cli.register(
+  function registerCli(): void {
+    bb.cli.register(
     defineCli({
       name: "freehand",
       summary:
@@ -1830,12 +1887,16 @@ export default async function plugin(bb: BbPluginApi) {
                     piInstalled: st.piInstalled,
                     ompInstalled: st.ompInstalled,
                   });
-                } catch {
-                  // Skip unreachable host during status check.
+                } catch (err) {
+                  bb.log.debug(
+                    `Skipping hooks status for host ${host.id}: ${err instanceof Error ? err.message : String(err)}`,
+                  );
                 }
               }
-            } catch {
-              // Ignore if hosts.list is unavailable.
+            } catch (err) {
+              bb.log.debug(
+                `hosts.list unavailable during status check: ${err instanceof Error ? err.message : String(err)}`,
+              );
             }
 
             let threadState: ThreadInspectorState | null = null;
@@ -1875,12 +1936,10 @@ export default async function plugin(bb: BbPluginApi) {
               const ceil = threadState.effectiveCeilingTokens
                 ? formatCompactTokens(threadState.effectiveCeilingTokens)
                 : "unknown";
-              const cachePct =
-                threadState.lastUsedTokens > 0
-                  ? Math.round(
-                      (threadState.lastCachedTokens / threadState.lastUsedTokens) * 100,
-                    )
-                  : 0;
+              const cachePct = computeCachePercent(
+                threadState.lastCachedTokens,
+                threadState.lastUsedTokens,
+              );
               lines.push(`Thread: ${threadState.threadId} (${threadState.enabled ? "enabled" : "disabled"})`);
               lines.push(
                 `Context: ${used} / ${ceil}${
@@ -2071,74 +2130,106 @@ export default async function plugin(bb: BbPluginApi) {
       },
     }),
   );
+  }
 
-  // --- Settings Updates, Realtime Subscriptions, Startup Reconciliation & Dispose ---
-
-  settings.onChange((next, prev) => {
-    currentSettings = next;
-    if (next.passiveMeterHooks !== prev.passiveMeterHooks) {
-      void syncHooksAllHosts(next.passiveMeterHooks).catch((err) => {
-        bb.log.warn(
-          `Failed to reconcile hooks on settings change: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      });
-    }
-    bb.rpc.experimental_invalidate(["freehand:global"]);
-  });
-
-  bb.background.service("startup-reconcile", {
-    async start(signal) {
-      if (signal.aborted) return;
-      await refreshBlackholeState();
-      if (signal.aborted) return;
-
-      const unsubSystem = bb.sdk.subscribe({
-        event: "system:changed",
-        callback: (ev) => {
-          if (ev.changes.includes("plugins-changed")) {
-            void refreshBlackholeState();
-          }
-        },
-      });
-      sdkUnsubscribers.push(unsubSystem);
-
-      const unsubHost = bb.sdk.subscribe({
-        event: "host:changed",
-        callback: (ev) => {
-          if (ev.changes.includes("host-connected") && ev.id) {
-            void syncHooksForHost(ev.id, currentSettings.passiveMeterHooks).catch((err) => {
-              bb.log.warn(
-                `Failed to sync hooks on host reconnect (${ev.id}): ${err instanceof Error ? err.message : String(err)}`,
-              );
-            });
-          }
-        },
-      });
-      sdkUnsubscribers.push(unsubHost);
-
-      if (!signal.aborted) {
-        try {
-          await syncHooksAllHosts(currentSettings.passiveMeterHooks);
-        } catch (err) {
+  function registerSettingsAndStartup(): void {
+    settings.onChange((next, prev) => {
+      currentSettings = next;
+      if (next.passiveMeterHooks !== prev.passiveMeterHooks) {
+        void syncHooksAllHosts(next.passiveMeterHooks).catch((err) => {
           bb.log.warn(
-            `Startup hook reconciliation failed: ${err instanceof Error ? err.message : String(err)}`,
+            `Failed to reconcile hooks on settings change: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+      }
+      bb.rpc.experimental_invalidate(["freehand:global"]);
+    });
+
+    bb.background.service("startup-reconcile", {
+      async start(signal) {
+        if (signal.aborted) return;
+        await refreshBlackholeState();
+        if (signal.aborted) return;
+
+        const unsubSystem = bb.sdk.subscribe({
+          event: "system:changed",
+          callback: (ev) => {
+            envProfileDirsCache = null;
+            if (ev.changes.includes("plugins-changed")) {
+              void refreshBlackholeState();
+            }
+          },
+        });
+        sdkUnsubscribers.push(unsubSystem);
+
+        const unsubProject = bb.sdk.subscribe({
+          event: "project:changed",
+          callback: () => {
+            envProfileDirsCache = null;
+          },
+        });
+        sdkUnsubscribers.push(unsubProject);
+
+        const unsubEnvironment = bb.sdk.subscribe({
+          event: "environment:changed",
+          callback: (ev) => {
+            if (ev.id) {
+              envCache.delete(ev.id);
+            } else {
+              envCache.clear();
+            }
+          },
+        });
+        sdkUnsubscribers.push(unsubEnvironment);
+
+        const unsubHost = bb.sdk.subscribe({
+          event: "host:changed",
+          callback: (ev) => {
+            if (ev.changes.includes("host-connected") && ev.id) {
+              void syncHooksForHost(ev.id, currentSettings.passiveMeterHooks).catch((err) => {
+                bb.log.warn(
+                  `Failed to sync hooks on host reconnect (${ev.id}): ${err instanceof Error ? err.message : String(err)}`,
+                );
+              });
+            }
+          },
+        });
+        sdkUnsubscribers.push(unsubHost);
+
+        if (!signal.aborted) {
+          try {
+            await syncHooksAllHosts(currentSettings.passiveMeterHooks);
+          } catch (err) {
+            bb.log.warn(
+              `Startup hook reconciliation failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+      },
+    });
+
+    // Only tear down server-side realtime listeners; never uninstall CLI hooks on reload/shutdown.
+    bb.onDispose(() => {
+      while (sdkUnsubscribers.length > 0) {
+        const unsub = sdkUnsubscribers.pop();
+        try {
+          unsub?.();
+        } catch (err) {
+          bb.log.debug(
+            `Subscription teardown error ignored: ${err instanceof Error ? err.message : String(err)}`,
           );
         }
       }
-    },
-  });
+    });
+  }
 
-  // Only tear down server-side realtime listeners; never uninstall CLI hooks on reload/shutdown.
-  bb.onDispose(() => {
-    while (sdkUnsubscribers.length > 0) {
-      const unsub = sdkUnsubscribers.pop();
-      try {
-        unsub?.();
-      } catch {
-        // Ignore already-closed subscriptions.
-      }
-    }
-  });
+  registerAgentTools();
+  registerSessionConfiguration();
+  registerDispatchHook();
+  registerLifecycleEvents();
+  registerAppRpc();
+  registerCli();
+  registerSettingsAndStartup();
 
   await refreshBlackholeState();
 }

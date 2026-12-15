@@ -322,7 +322,7 @@ export function eventRowToRecallEntry(
           const exitStr =
             item.exitCode !== undefined ? ` (exit ${item.exitCode})` : ` (${item.status})`;
           const shortCmd =
-            item.command.length > 90 ? `${item.command.slice(0, 87)}...` : item.command;
+            item.command.length > 90 ? `${item.command.slice(0, 89)}…` : item.command;
           const bodyParts = [`$ ${item.command}`, `cwd: ${item.cwd}`, `status: ${item.status}${exitStr}`];
           if (item.aggregatedOutput) {
             bodyParts.push("", item.aggregatedOutput);
@@ -673,266 +673,283 @@ export function getTouchedFilesSummary(
   return Array.from(map.entries()).map(([path, seqs]) => ({ path, seqs }));
 }
 
-export function runRecallQuery(
+function querySingleEntry(
   db: Database.Database,
   threadId: string,
-  rawQuery: string,
-  offset = 0,
-  maxChars = RECALL_MAX_CHARS,
+  seq: number,
+  offset: number,
+  maxChars: number,
 ): string {
-  const query = rawQuery.trim();
-  const safeOffset = Math.max(0, Math.floor(offset));
+  const row = db
+    .prepare(
+      `SELECT rowid, thread_id, seq, created_at_ms, kind, tool_name, touched_paths, title, body
+       FROM recall_entries WHERE thread_id = ? AND seq = ?`,
+    )
+    .get(threadId, seq) as RecallEntryRow | undefined;
+  if (!row) {
+    return `No indexed entry found at #${seq}.`;
+  }
+  const header = `#${row.seq} [${row.kind}${row.tool_name ? `:${row.tool_name}` : ""}] ${row.title}`;
+  const pathsLine = row.touched_paths ? `\nTouched: ${row.touched_paths}` : "";
+  const full = `${header}${pathsLine}\n\n${row.body}`;
+  return paginateText(full, offset, maxChars);
+}
 
-  // 1. Exact single event: #142
-  const singleSeqMatch = /^#(\d+)$/.exec(query);
-  if (singleSeqMatch) {
-    const seq = Number(singleSeqMatch[1]);
-    const row = db
-      .prepare(
-        `SELECT rowid, thread_id, seq, created_at_ms, kind, tool_name, touched_paths, title, body
-         FROM recall_entries WHERE thread_id = ? AND seq = ?`,
-      )
-      .get(threadId, seq) as RecallEntryRow | undefined;
-    if (!row) {
-      return `No indexed entry found at #${seq}.`;
+function queryEntryRange(
+  db: Database.Database,
+  threadId: string,
+  a: number,
+  b: number,
+  offset: number,
+  maxChars: number,
+): string {
+  const low = Math.min(a, b);
+  const high = Math.max(a, b);
+  const rows = db
+    .prepare(
+      `SELECT rowid, thread_id, seq, created_at_ms, kind, tool_name, touched_paths, title, body
+       FROM recall_entries
+       WHERE thread_id = ? AND seq BETWEEN ? AND ?
+       ORDER BY seq ASC`,
+    )
+    .all(threadId, low, high) as RecallEntryRow[];
+  if (rows.length === 0) {
+    return `No indexed entries between #${low} and #${high}.`;
+  }
+  const sliced = rows.slice(offset);
+  if (sliced.length === 0) {
+    return `Offset ${offset} is past the ${rows.length} entries in #${low}..#${high}.`;
+  }
+  const blocks = sliced.map(
+    (r) =>
+      `#${r.seq} [${r.kind}${r.tool_name ? `:${r.tool_name}` : ""}] ${r.title}\n${formatSnippet(r.body, [], 500)}`,
+  );
+  return packLines(
+    `Entries #${low}..#${high} (${rows.length} total):`,
+    blocks,
+    offset,
+    rows.length,
+    maxChars,
+  );
+}
+
+function queryCheckpoints(
+  db: Database.Database,
+  threadId: string,
+  cpNumStr: string | undefined,
+  offset: number,
+  maxChars: number,
+): string {
+  if (cpNumStr) {
+    const cpNum = Number(cpNumStr);
+    const cp = db
+      .prepare(`SELECT * FROM checkpoints WHERE thread_id = ? AND cp_number = ?`)
+      .get(threadId, cpNum) as CheckpointRow | undefined;
+    if (!cp) {
+      return `Checkpoint #${cpNum} not found.`;
     }
-    const header = `#${row.seq} [${row.kind}${row.tool_name ? `:${row.tool_name}` : ""}] ${row.title}`;
-    const pathsLine = row.touched_paths ? `\nTouched: ${row.touched_paths}` : "";
-    const full = `${header}${pathsLine}\n\n${row.body}`;
-    return paginateText(full, safeOffset, maxChars);
+    const parts = [
+      `Checkpoint #${cp.cp_number} (${cp.trigger_kind}, staged #${cp.staged_at_seq}, cleared #${cp.clear_seq}${cp.tokens_before !== null ? `, tokens before: ${cp.tokens_before}` : ""})`,
+    ];
+    if (cp.pinned) {
+      parts.push(`### Pinned\n${cp.pinned}`);
+    }
+    parts.push(`### Brief\n${cp.brief}`);
+    parts.push(`### Mechanical Footer\n${cp.mechanical_footer}`);
+    if (cp.next_step) {
+      parts.push(`### Next Step\n${cp.next_step}`);
+    }
+    return paginateText(parts.join("\n\n"), offset, maxChars);
   }
 
-  // 2. Range: #140..150
-  const rangeMatch = /^#(\d+)\.\.#?(\d+)$/.exec(query);
-  if (rangeMatch) {
-    const a = Number(rangeMatch[1]);
-    const b = Number(rangeMatch[2]);
-    const low = Math.min(a, b);
-    const high = Math.max(a, b);
+  const cps = db
+    .prepare(`SELECT * FROM checkpoints WHERE thread_id = ? ORDER BY cp_number ASC`)
+    .all(threadId) as CheckpointRow[];
+  if (cps.length === 0) {
+    return "No checkpoints recorded for this thread yet.";
+  }
+  const sliced = cps.slice(offset);
+  if (sliced.length === 0) {
+    return `Offset ${offset} is past the ${cps.length} checkpoint(s).`;
+  }
+  const blocks = sliced.map((cp) => {
+    const tokensStr =
+      cp.tokens_before !== null ? `${cp.tokens_before} tokens before` : "tokens n/a";
+    return `CP #${cp.cp_number} (${cp.trigger_kind}, clear #${cp.clear_seq}, ${tokensStr})\n${formatSnippet(cp.brief, [], 300)}`;
+  });
+  return packLines(
+    `Checkpoints (${cps.length} total, query "checkpoint:<N>" for full text):`,
+    blocks,
+    offset,
+    cps.length,
+    maxChars,
+  );
+}
+
+function queryTouchedFiles(
+  db: Database.Database,
+  threadId: string,
+  rawFilter: string | undefined,
+  offset: number,
+  maxChars: number,
+): string {
+  const filter = (rawFilter ?? "").trim().toLowerCase();
+  const all = getTouchedFilesSummary(db, threadId);
+  const filtered = filter
+    ? all.filter((entry) => entry.path.toLowerCase().includes(filter))
+    : all;
+  if (filtered.length === 0) {
+    return filter
+      ? `No touched files matching "${rawFilter?.trim()}".`
+      : "No touched files recorded for this thread yet.";
+  }
+  const sliced = filtered.slice(offset);
+  if (sliced.length === 0) {
+    return `Offset ${offset} is past the ${filtered.length} touched file(s).`;
+  }
+  const blocks = sliced.map(
+    (item) => `- ${item.path} (${item.seqs.map((s) => `#${s}`).join(", ")})`,
+  );
+  return packLines(
+    `Touched files (${filtered.length} matching):`,
+    blocks,
+    offset,
+    filtered.length,
+    maxChars,
+  );
+}
+
+function queryDiffEntries(
+  db: Database.Database,
+  threadId: string,
+  rawTerms: string | undefined,
+  offset: number,
+  maxChars: number,
+): string {
+  const terms = (rawTerms ?? "").trim();
+  if (!terms) {
     const rows = db
       .prepare(
         `SELECT rowid, thread_id, seq, created_at_ms, kind, tool_name, touched_paths, title, body
          FROM recall_entries
-         WHERE thread_id = ? AND seq BETWEEN ? AND ?
-         ORDER BY seq ASC`,
-      )
-      .all(threadId, low, high) as RecallEntryRow[];
-    if (rows.length === 0) {
-      return `No indexed entries between #${low} and #${high}.`;
-    }
-    const sliced = rows.slice(safeOffset);
-    if (sliced.length === 0) {
-      return `Offset ${safeOffset} is past the ${rows.length} entries in #${low}..#${high}.`;
-    }
-    const blocks = sliced.map(
-      (r) =>
-        `#${r.seq} [${r.kind}${r.tool_name ? `:${r.tool_name}` : ""}] ${r.title}\n${formatSnippet(r.body, [], 500)}`,
-    );
-    return packLines(
-      `Entries #${low}..#${high} (${rows.length} total):`,
-      blocks,
-      safeOffset,
-      rows.length,
-      maxChars,
-    );
-  }
-
-  // 3. Checkpoints: "checkpoint" or "checkpoint:K"
-  const cpMatch = /^checkpoint(?::(\d+))?$/i.exec(query);
-  if (cpMatch) {
-    if (cpMatch[1]) {
-      const cpNum = Number(cpMatch[1]);
-      const cp = db
-        .prepare(`SELECT * FROM checkpoints WHERE thread_id = ? AND cp_number = ?`)
-        .get(threadId, cpNum) as CheckpointRow | undefined;
-      if (!cp) {
-        return `Checkpoint #${cpNum} not found.`;
-      }
-      const parts = [
-        `Checkpoint #${cp.cp_number} (${cp.trigger_kind}, staged #${cp.staged_at_seq}, cleared #${cp.clear_seq}${cp.tokens_before !== null ? `, tokens before: ${cp.tokens_before}` : ""})`,
-      ];
-      if (cp.pinned) {
-        parts.push(`### Pinned\n${cp.pinned}`);
-      }
-      parts.push(`### Brief\n${cp.brief}`);
-      parts.push(`### Mechanical Footer\n${cp.mechanical_footer}`);
-      if (cp.next_step) {
-        parts.push(`### Next Step\n${cp.next_step}`);
-      }
-      return paginateText(parts.join("\n\n"), safeOffset, maxChars);
-    }
-
-    const cps = db
-      .prepare(`SELECT * FROM checkpoints WHERE thread_id = ? ORDER BY cp_number ASC`)
-      .all(threadId) as CheckpointRow[];
-    if (cps.length === 0) {
-      return "No checkpoints recorded for this thread yet.";
-    }
-    const sliced = cps.slice(safeOffset);
-    if (sliced.length === 0) {
-      return `Offset ${safeOffset} is past the ${cps.length} checkpoint(s).`;
-    }
-    const blocks = sliced.map((cp) => {
-      const tokensStr =
-        cp.tokens_before !== null ? `${cp.tokens_before} tokens before` : "tokens n/a";
-      return `CP #${cp.cp_number} (${cp.trigger_kind}, clear #${cp.clear_seq}, ${tokensStr})\n${formatSnippet(cp.brief, [], 300)}`;
-    });
-    return packLines(
-      `Checkpoints (${cps.length} total, query "checkpoint:<N>" for full text):`,
-      blocks,
-      safeOffset,
-      cps.length,
-      maxChars,
-    );
-  }
-
-  // 4. Touched files: "mode:touched [filter]"
-  const touchedMatch = /^mode:touched(?:\s+(.*))?$/i.exec(query);
-  if (touchedMatch) {
-    const filter = (touchedMatch[1] ?? "").trim().toLowerCase();
-    const all = getTouchedFilesSummary(db, threadId);
-    const filtered = filter
-      ? all.filter((entry) => entry.path.toLowerCase().includes(filter))
-      : all;
-    if (filtered.length === 0) {
-      return filter
-        ? `No touched files matching "${touchedMatch[1]?.trim()}".`
-        : "No touched files recorded for this thread yet.";
-    }
-    const sliced = filtered.slice(safeOffset);
-    if (sliced.length === 0) {
-      return `Offset ${safeOffset} is past the ${filtered.length} touched file(s).`;
-    }
-    const blocks = sliced.map(
-      (item) => `- ${item.path} (${item.seqs.map((s) => `#${s}`).join(", ")})`,
-    );
-    return packLines(
-      `Touched files (${filtered.length} matching):`,
-      blocks,
-      safeOffset,
-      filtered.length,
-      maxChars,
-    );
-  }
-
-  // 5. Diff search: "mode:diff [terms]"
-  const diffMatch = /^mode:diff(?:\s+(.*))?$/i.exec(query);
-  if (diffMatch) {
-    const terms = (diffMatch[1] ?? "").trim();
-    if (!terms) {
-      const rows = db
-        .prepare(
-          `SELECT rowid, thread_id, seq, created_at_ms, kind, tool_name, touched_paths, title, body
-           FROM recall_entries
-           WHERE thread_id = ? AND kind = 'diff'
-           ORDER BY seq DESC
-           LIMIT 25 OFFSET ?`,
-        )
-        .all(threadId, safeOffset) as RecallEntryRow[];
-      const countRow = db
-        .prepare(`SELECT COUNT(*) AS cnt FROM recall_entries WHERE thread_id = ? AND kind = 'diff'`)
-        .get(threadId) as { cnt: number };
-      if (rows.length === 0) {
-        return "No diff entries found for this thread.";
-      }
-      const blocks = rows.map(
-        (r) => `#${r.seq} [diff] ${r.title}\n${formatSnippet(r.body, [], 500)}`,
-      );
-      return packLines(
-        `Diff entries (${countRow.cnt} total):`,
-        blocks,
-        safeOffset,
-        countRow.cnt,
-        maxChars,
-      );
-    }
-
-    const sanitized = sanitizeFts5Query(terms);
-    const rows = db
-      .prepare(
-        `SELECT e.seq, e.kind, e.tool_name, e.title, e.body, bm25(recall_fts) AS rank
-         FROM recall_fts
-         JOIN recall_entries e ON e.rowid = recall_fts.rowid
-         WHERE recall_fts MATCH ? AND e.thread_id = ? AND e.kind = 'diff'
-         ORDER BY rank
+         WHERE thread_id = ? AND kind = 'diff'
+         ORDER BY seq DESC
          LIMIT 25 OFFSET ?`,
       )
-      .all(sanitized, threadId, safeOffset) as Array<{
-      seq: number;
-      kind: string;
-      tool_name: string | null;
-      title: string;
-      body: string;
-      rank: number;
-    }>;
+      .all(threadId, offset) as RecallEntryRow[];
+    const countRow = db
+      .prepare(`SELECT COUNT(*) AS cnt FROM recall_entries WHERE thread_id = ? AND kind = 'diff'`)
+      .get(threadId) as { cnt: number };
     if (rows.length === 0) {
-      return `No diff entries matching ${terms}.`;
+      return "No diff entries found for this thread.";
     }
-    const needleTerms = terms.split(/\s+/).filter(Boolean);
     const blocks = rows.map(
-      (r) => `#${r.seq} [diff] ${r.title}\n${formatSnippet(r.body, needleTerms, 500)}`,
+      (r) => `#${r.seq} [diff] ${r.title}\n${formatSnippet(r.body, [], 500)}`,
     );
     return packLines(
-      `Diff matches for "${terms}":`,
+      `Diff entries (${countRow.cnt} total):`,
       blocks,
-      safeOffset,
-      safeOffset + rows.length + (rows.length === 25 ? 1 : 0),
+      offset,
+      countRow.cnt,
       maxChars,
     );
   }
 
-  // 6. Regex search: /pattern/flags
-  const regexMatch = /^\/(.+)\/([gimsuy]*)$/.exec(query);
-  if (regexMatch) {
-    const pattern = regexMatch[1]!;
-    const rawFlags = regexMatch[2] || "i";
-    // Strip 'g' and 'y' so stateful .test() does not skip alternating matches.
-    const safeFlags = rawFlags.replace(/[gy]/g, "");
-    let re: RegExp;
-    try {
-      re = new RegExp(pattern, safeFlags);
-    } catch (err) {
-      return `Invalid regular expression: ${err instanceof Error ? err.message : String(err)}`;
-    }
+  const sanitized = sanitizeFts5Query(terms);
+  const rows = db
+    .prepare(
+      `SELECT e.seq, e.kind, e.tool_name, e.title, e.body, bm25(recall_fts) AS rank
+       FROM recall_fts
+       JOIN recall_entries e ON e.rowid = recall_fts.rowid
+       WHERE recall_fts MATCH ? AND e.thread_id = ? AND e.kind = 'diff'
+       ORDER BY rank
+       LIMIT 25 OFFSET ?`,
+    )
+    .all(sanitized, threadId, offset) as Array<{
+    seq: number;
+    kind: string;
+    tool_name: string | null;
+    title: string;
+    body: string;
+    rank: number;
+  }>;
+  if (rows.length === 0) {
+    return `No diff entries matching ${terms}.`;
+  }
+  const needleTerms = terms.split(/\s+/).filter(Boolean);
+  const blocks = rows.map(
+    (r) => `#${r.seq} [diff] ${r.title}\n${formatSnippet(r.body, needleTerms, 500)}`,
+  );
+  return packLines(
+    `Diff matches for "${terms}":`,
+    blocks,
+    offset,
+    offset + rows.length + (rows.length === 25 ? 1 : 0),
+    maxChars,
+  );
+}
 
-    const allRows = db
-      .prepare(
-        `SELECT rowid, thread_id, seq, created_at_ms, kind, tool_name, touched_paths, title, body
-         FROM recall_entries WHERE thread_id = ? ORDER BY seq ASC`,
-      )
-      .all(threadId) as RecallEntryRow[];
-
-    const matched: Array<{ row: RecallEntryRow; matchText: string }> = [];
-    for (const row of allRows) {
-      const m =
-        re.exec(row.body) ??
-        re.exec(row.title) ??
-        (row.touched_paths ? re.exec(row.touched_paths) : null);
-      if (m) {
-        matched.push({ row, matchText: m[0] });
-      }
-    }
-    if (matched.length === 0) {
-      return `No entries matching /${pattern}/${rawFlags}.`;
-    }
-    const sliced = matched.slice(safeOffset);
-    if (sliced.length === 0) {
-      return `Offset ${safeOffset} is past the ${matched.length} regex match(es).`;
-    }
-    const blocks = sliced.map(
-      ({ row, matchText }) =>
-        `#${row.seq} [${row.kind}${row.tool_name ? `:${row.tool_name}` : ""}] ${row.title}\n${formatSnippet(row.body, matchText ? [matchText] : [], 450)}`,
-    );
-    return packLines(
-      `Regex /${pattern}/${rawFlags} (${matched.length} matches):`,
-      blocks,
-      safeOffset,
-      matched.length,
-      maxChars,
-    );
+function queryRegexEntries(
+  db: Database.Database,
+  threadId: string,
+  pattern: string,
+  rawFlags: string,
+  offset: number,
+  maxChars: number,
+): string {
+  // Strip 'g' and 'y' so stateful .exec() does not skip alternating matches.
+  const safeFlags = rawFlags.replace(/[gy]/g, "");
+  let re: RegExp;
+  try {
+    re = new RegExp(pattern, safeFlags);
+  } catch (err) {
+    return `Invalid regular expression: ${err instanceof Error ? err.message : String(err)}`;
   }
 
-  // 7. Default: BM25 FTS5 free-text search with mandatory double-quote token sanitization
+  const allRows = db
+    .prepare(
+      `SELECT rowid, thread_id, seq, created_at_ms, kind, tool_name, touched_paths, title, body
+       FROM recall_entries WHERE thread_id = ? ORDER BY seq ASC`,
+    )
+    .all(threadId) as RecallEntryRow[];
+
+  const matched: Array<{ row: RecallEntryRow; matchText: string }> = [];
+  for (const row of allRows) {
+    const m =
+      re.exec(row.body) ??
+      re.exec(row.title) ??
+      (row.touched_paths ? re.exec(row.touched_paths) : null);
+    if (m) {
+      matched.push({ row, matchText: m[0] });
+    }
+  }
+  if (matched.length === 0) {
+    return `No entries matching /${pattern}/${rawFlags}.`;
+  }
+  const sliced = matched.slice(offset);
+  if (sliced.length === 0) {
+    return `Offset ${offset} is past the ${matched.length} regex match(es).`;
+  }
+  const blocks = sliced.map(
+    ({ row, matchText }) =>
+      `#${row.seq} [${row.kind}${row.tool_name ? `:${row.tool_name}` : ""}] ${row.title}\n${formatSnippet(row.body, matchText ? [matchText] : [], 450)}`,
+  );
+  return packLines(
+    `Regex /${pattern}/${rawFlags} (${matched.length} matches):`,
+    blocks,
+    offset,
+    matched.length,
+    maxChars,
+  );
+}
+
+function queryBm25Entries(
+  db: Database.Database,
+  threadId: string,
+  query: string,
+  offset: number,
+  maxChars: number,
+): string {
   const sanitized = sanitizeFts5Query(query);
   if (!sanitized) {
     return "Query must contain at least one search term.";
@@ -947,7 +964,7 @@ export function runRecallQuery(
        ORDER BY rank
        LIMIT 25 OFFSET ?`,
     )
-    .all(sanitized, threadId, safeOffset) as Array<{
+    .all(sanitized, threadId, offset) as Array<{
     seq: number;
     kind: string;
     tool_name: string | null;
@@ -968,8 +985,65 @@ export function runRecallQuery(
   return packLines(
     `Recall results for "${query}" (use "#<seq>" to inspect any entry in full):`,
     blocks,
-    safeOffset,
-    safeOffset + rows.length + (rows.length === 25 ? 1 : 0),
+    offset,
+    offset + rows.length + (rows.length === 25 ? 1 : 0),
     maxChars,
   );
+}
+
+export function runRecallQuery(
+  db: Database.Database,
+  threadId: string,
+  rawQuery: string,
+  offset = 0,
+  maxChars = RECALL_MAX_CHARS,
+): string {
+  const query = rawQuery.trim();
+  const safeOffset = Math.max(0, Math.floor(offset));
+
+  const singleSeqMatch = /^#(\d+)$/.exec(query);
+  if (singleSeqMatch) {
+    return querySingleEntry(db, threadId, Number(singleSeqMatch[1]), safeOffset, maxChars);
+  }
+
+  const rangeMatch = /^#(\d+)\.\.#?(\d+)$/.exec(query);
+  if (rangeMatch) {
+    return queryEntryRange(
+      db,
+      threadId,
+      Number(rangeMatch[1]),
+      Number(rangeMatch[2]),
+      safeOffset,
+      maxChars,
+    );
+  }
+
+  const cpMatch = /^checkpoint(?::(\d+))?$/i.exec(query);
+  if (cpMatch) {
+    return queryCheckpoints(db, threadId, cpMatch[1], safeOffset, maxChars);
+  }
+
+  const touchedMatch = /^mode:touched(?:\s+(.*))?$/i.exec(query);
+  if (touchedMatch) {
+    return queryTouchedFiles(db, threadId, touchedMatch[1], safeOffset, maxChars);
+  }
+
+  const diffMatch = /^mode:diff(?:\s+(.*))?$/i.exec(query);
+  if (diffMatch) {
+    return queryDiffEntries(db, threadId, diffMatch[1], safeOffset, maxChars);
+  }
+
+  const regexMatch = /^\/(.+)\/([gimsuy]*)$/.exec(query);
+  if (regexMatch) {
+    return queryRegexEntries(
+      db,
+      threadId,
+      regexMatch[1]!,
+      regexMatch[2] || "i",
+      safeOffset,
+      maxChars,
+    );
+  }
+
+  return queryBm25Entries(db, threadId, query, safeOffset, maxChars);
 }

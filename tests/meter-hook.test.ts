@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { formatMeterLine } from "../src/contract.js";
 import {
   METER_HOOK_SOURCE,
   buildPiOmpExtensionSource,
@@ -533,5 +534,125 @@ process.stdout.write(
     expect(out.res2).toBeNull();
     expect(out.res3.content[1]?.text).toContain("[meter] step 3 | ctx 51k / 200k (26%)");
     expect(out.ompRes.content[1]?.text).toContain("[meter] step 1 | ctx 25k / 200k (13%)");
+  });
+
+  it("emits exact character-for-character formatMeterLine parity across meter-hook.mjs and bb-freehand.js", () => {
+    const hookPath = path.join(tmpDir, "meter-hook.mjs");
+    fs.writeFileSync(hookPath, METER_HOOK_SOURCE, { mode: 0o700 });
+
+    const cases = [
+      {
+        key: "parity_autocompact",
+        usedTokens: 165_500,
+        effectiveCeilingTokens: 512_000,
+        modelContextWindow: 1_048_576,
+        cachedInputTokens: 130_000,
+        checkpointCount: 2,
+        elapsedMs: 0,
+      },
+      {
+        key: "parity_percent",
+        usedTokens: 74_000,
+        effectiveCeilingTokens: 258_400,
+        modelContextWindow: 258_400,
+        cachedInputTokens: 90_000,
+        checkpointCount: 0,
+        elapsedMs: 126_000,
+      },
+    ];
+
+    const driverLines: string[] = [
+      `import ext from "./bb-freehand.js";`,
+      `const results = {};`,
+    ];
+
+    for (const c of cases) {
+      const turnStartedAtMs = c.elapsedMs > 0 ? Date.now() - c.elapsedMs : 0;
+      writeSession(c.key, {
+        providerId: "antigravity-plus",
+        usedTokens: c.usedTokens,
+        effectiveCeilingTokens: c.effectiveCeilingTokens,
+        modelContextWindow: c.modelContextWindow,
+        cachedInputTokens: c.cachedInputTokens,
+        checkpointCount: c.checkpointCount,
+        turnStartedAtMs,
+        meterStepInterval: 1,
+      });
+
+      const hookOut = runHook(hookPath, {
+        conversationId: c.key,
+        invocationNum: 1,
+      });
+      const hookLine = (
+        hookOut.injectSteps as Array<{ systemMessage: { systemMessage: string } }>
+      )[0]!.systemMessage.systemMessage;
+
+      const expected = formatMeterLine({
+        step: 1,
+        usedTokens: c.usedTokens,
+        effectiveCeilingTokens: c.effectiveCeilingTokens,
+        modelContextWindow: c.modelContextWindow,
+        cachedInputTokens: c.cachedInputTokens,
+        checkpointCount: c.checkpointCount,
+        elapsedMs: c.elapsedMs,
+      });
+      expect(hookLine).toBe(expected);
+
+      // Write separate session key for bb-freehand.js so its .meter.json starts fresh
+      const piKey = `${c.key}_pi`;
+      writeSession(piKey, {
+        providerId: "pi",
+        usedTokens: c.usedTokens,
+        effectiveCeilingTokens: c.effectiveCeilingTokens,
+        modelContextWindow: c.modelContextWindow,
+        cachedInputTokens: c.cachedInputTokens,
+        checkpointCount: c.checkpointCount,
+        turnStartedAtMs,
+        meterStepInterval: 1,
+      });
+
+      driverLines.push(`{
+        const handlers = new Map();
+        ext({ on(ev, fn) { handlers.set(ev, fn); } });
+        handlers.get("turn_start")();
+        const res = handlers.get("tool_result")(
+          { toolName: "bash", content: [] },
+          {
+            sessionManager: {
+              getSessionId: () => ${JSON.stringify(piKey)},
+              getSessionFile: () => ${JSON.stringify(`/tmp/${piKey}.jsonl`)},
+              getBranch: () => [],
+            },
+            getContextUsage: () => ({ tokens: ${c.usedTokens}, contextWindow: ${c.modelContextWindow} }),
+          },
+        );
+        results[${JSON.stringify(c.key)}] = res?.content?.[0]?.text ?? null;
+      }`);
+    }
+
+    driverLines.push(`process.stdout.write(JSON.stringify(results));`);
+    const driverPath = path.join(tmpDir, "parity-driver.mjs");
+    fs.writeFileSync(driverPath, driverLines.join("\n"));
+
+    const proc = spawnSync(process.execPath, [driverPath], {
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    expect(proc.status).toBe(0);
+    expect(proc.stderr).toBe("");
+    const piResults = JSON.parse(proc.stdout) as Record<string, string | null>;
+
+    for (const c of cases) {
+      const expected = formatMeterLine({
+        step: 1,
+        usedTokens: c.usedTokens,
+        effectiveCeilingTokens: c.effectiveCeilingTokens,
+        modelContextWindow: c.modelContextWindow,
+        cachedInputTokens: c.cachedInputTokens,
+        checkpointCount: c.checkpointCount,
+        elapsedMs: c.elapsedMs,
+      });
+      expect(piResults[c.key]).toBe(expected);
+    }
   });
 });

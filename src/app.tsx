@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   Markdown,
   definePluginApp,
@@ -21,30 +21,24 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Icon } from "@/components/ui/icon";
 import {
   appRpcContract,
+  computeCachePercent,
   formatCompactTokens,
   type CheckpointSummary,
   type ThreadInspectorState,
 } from "./contract.js";
 
-function computeCachePercent(state: ThreadInspectorState): number {
-  if (state.lastUsedTokens <= 0) return 0;
-  return Math.min(
-    100,
-    Math.max(0, Math.round((state.lastCachedTokens / state.lastUsedTokens) * 100)),
-  );
-}
-
-function formatStatusLabel(state: ThreadInspectorState): string {
+function formatStatusDetails(state: ThreadInspectorState): string {
   if (state.isBlackholeRunning) {
-    return "FreeHand · Paused (disable Blackhole)";
+    return "Paused (disable Blackhole)";
   }
   if (!state.enabled) {
-    return "FreeHand · Disabled";
+    return "Disabled";
   }
 
-  const parts: string[] = ["FreeHand"];
+  const parts: string[] = [];
   if (state.checkpointCount > 0) {
     parts.push(`CP #${state.checkpointCount}`);
   }
@@ -54,13 +48,20 @@ function formatStatusLabel(state: ThreadInspectorState): string {
       ? formatCompactTokens(state.effectiveCeilingTokens)
       : null;
     parts.push(ceil ? `${used} / ${ceil}` : used);
-    parts.push(`${computeCachePercent(state)}% cached`);
+    parts.push(
+      `${computeCachePercent(state.lastCachedTokens, state.lastUsedTokens)}% cached`,
+    );
   } else if (state.pendingCheckpoint) {
     parts.push("Checkpoint staged");
   } else if (state.checkpointCount === 0) {
     parts.push("Ready");
   }
   return parts.join(" · ");
+}
+
+function formatStatusLabel(state: ThreadInspectorState): string {
+  const details = formatStatusDetails(state);
+  return details ? `FreeHand · ${details}` : "FreeHand";
 }
 
 function formatTriggerLabel(kind: CheckpointSummary["triggerKind"]): string {
@@ -87,39 +88,15 @@ function formatTokenDelta(
   return `${base} (${sign}${formatCompactTokens(Math.abs(delta))} vs CP #${prev.cpNumber})`;
 }
 
-function WorkingMemoryInspectorBody({
-  state,
-  threadStatus,
-}: {
-  state: ThreadInspectorState;
-  threadStatus: string | null;
-}) {
-  const enabledId = useId();
-  const [expandedCps, setExpandedCps] = useState<Record<number, boolean>>({});
-
-  const triggerCheckpoint = experimental_useRpcMutation({
+function useTriggerCheckpoint(threadId: string) {
+  const mutation = experimental_useRpcMutation({
     contract: appRpcContract,
     method: "triggerCheckpoint",
   });
-  const forgetMemory = experimental_useRpcMutation({
-    contract: appRpcContract,
-    method: "forgetWorkingMemory",
-  });
-  const setEnabled = experimental_useRpcMutation({
-    contract: appRpcContract,
-    method: "setThreadEnabled",
-  });
 
-  const canWarmCheckpoint =
-    !state.isBlackholeRunning && state.enabled && threadStatus === "idle";
-  const canRecover = !state.isBlackholeRunning && state.canRecoverOverflow;
-
-  async function handleCheckpoint(recover: boolean) {
+  async function trigger(recover: boolean) {
     try {
-      const res = await triggerCheckpoint.mutate({
-        threadId: state.threadId,
-        recover,
-      });
+      const res = await mutation.mutate({ threadId, recover });
       toast.success(res.message);
     } catch (error) {
       experimental_showErrorToast({
@@ -131,9 +108,69 @@ function WorkingMemoryInspectorBody({
     }
   }
 
+  return {
+    trigger,
+    isPending: mutation.isPending,
+  };
+}
+
+function WorkingMemoryInspectorBody({
+  state,
+  threadStatus,
+}: {
+  state: ThreadInspectorState;
+  threadStatus: string | null;
+}) {
+  const enabledId = useId();
+  const historyId = useId();
+  const [expandedCps, setExpandedCps] = useState<Record<number, boolean>>({});
+  const [confirmingForget, setConfirmingForget] = useState(false);
+
+  const triggerCheckpoint = useTriggerCheckpoint(state.threadId);
+  const forgetMemory = experimental_useRpcMutation({
+    contract: appRpcContract,
+    method: "forgetWorkingMemory",
+  });
+  const setEnabled = experimental_useRpcMutation({
+    contract: appRpcContract,
+    method: "setThreadEnabled",
+  });
+
+  const isConfirmingForget = confirmingForget && state.activeMemory;
+
+  useEffect(() => {
+    if (!state.activeMemory) {
+      setConfirmingForget(false);
+    }
+  }, [state.activeMemory]);
+
+  useEffect(() => {
+    if (!isConfirmingForget) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setConfirmingForget(false);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [isConfirmingForget]);
+
+  const canWarmCheckpoint =
+    !state.isBlackholeRunning && state.enabled && threadStatus === "idle";
+  const canRecover = !state.isBlackholeRunning && state.canRecoverOverflow;
+  const showIdleHint =
+    !canRecover &&
+    !canWarmCheckpoint &&
+    !state.isBlackholeRunning &&
+    state.enabled &&
+    threadStatus !== "idle";
+
   async function handleForget() {
     try {
       await forgetMemory.mutate({ threadId: state.threadId });
+      setConfirmingForget(false);
       toast.success("Working memory cleared (archive preserved)");
     } catch (error) {
       experimental_showErrorToast({
@@ -165,149 +202,216 @@ function WorkingMemoryInspectorBody({
   }
 
   return (
-    <div className="flex flex-col gap-4 text-sm text-foreground">
+    <div className="flex flex-col text-sm text-foreground">
       {state.isBlackholeRunning ? (
-        <div className="rounded-md border border-border bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
-          FreeHand is paused because <strong className="text-foreground">Blackhole</strong> is enabled. Disable Blackhole in Installed Plugins to activate FreeHand.
+        <div className="mb-3 rounded-sm border border-border bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
+          FreeHand is paused because{" "}
+          <strong className="font-medium text-foreground">Blackhole</strong> is
+          enabled. Disable Blackhole in Installed Plugins to activate FreeHand.
         </div>
       ) : null}
 
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card px-3 py-2">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 pb-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           {canRecover ? (
             <Button
               size="sm"
               variant="default"
+              className="relative before:absolute before:-inset-y-1.5 before:inset-x-0"
               disabled={triggerCheckpoint.isPending}
-              onClick={() => void handleCheckpoint(true)}
+              onClick={() => void triggerCheckpoint.trigger(true)}
             >
-              Recover Context
+              {triggerCheckpoint.isPending ? "Recovering…" : "Recover context"}
             </Button>
           ) : (
             <Button
               size="sm"
               variant="default"
+              className="relative before:absolute before:-inset-y-1.5 before:inset-x-0"
               disabled={!canWarmCheckpoint || triggerCheckpoint.isPending}
-              onClick={() => void handleCheckpoint(false)}
+              onClick={() => void triggerCheckpoint.trigger(false)}
             >
-              Checkpoint Now
+              {triggerCheckpoint.isPending ? "Starting…" : "Checkpoint now"}
             </Button>
           )}
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={!state.activeMemory || forgetMemory.isPending}
-            onClick={() => void handleForget()}
-          >
-            Forget Working Memory
-          </Button>
+          {showIdleHint ? (
+            <span className="text-xs text-muted-foreground">
+              Available when thread is idle
+            </span>
+          ) : null}
         </div>
 
-        <label
-          htmlFor={enabledId}
-          className="inline-flex cursor-pointer items-center gap-2 text-xs text-muted-foreground"
-        >
-          <Checkbox
-            id={enabledId}
-            checked={state.enabled}
-            disabled={setEnabled.isPending}
-            onCheckedChange={(checked) => void handleEnabledChange(checked)}
-          />
-          <span>Enabled</span>
-        </label>
+        <div className="flex flex-wrap items-center gap-2">
+          {state.activeMemory ? (
+            isConfirmingForget ? (
+              <div
+                role="group"
+                aria-label="Confirm forgetting working memory"
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                <span className="text-xs text-muted-foreground">
+                  Forget active memory?
+                </span>
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  className="relative before:absolute before:-inset-y-1.5 before:inset-x-0"
+                  disabled={forgetMemory.isPending}
+                  onClick={() => void handleForget()}
+                >
+                  {forgetMemory.isPending ? "Clearing…" : "Confirm"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="relative before:absolute before:-inset-y-1.5 before:inset-x-0"
+                  disabled={forgetMemory.isPending}
+                  onClick={() => setConfirmingForget(false)}
+                >
+                  Cancel
+                </Button>
+              </div>
+            ) : (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="relative text-muted-foreground hover:text-destructive before:absolute before:-inset-y-1.5 before:inset-x-0"
+                disabled={forgetMemory.isPending}
+                onClick={() => setConfirmingForget(true)}
+              >
+                Forget memory
+              </Button>
+            )
+          ) : null}
+
+          {state.activeMemory ? (
+            <span aria-hidden="true" className="h-4 w-px bg-border" />
+          ) : null}
+
+          <label
+            htmlFor={enabledId}
+            className="inline-flex min-h-9 max-md:pointer-coarse:min-h-11 cursor-pointer select-none touch-manipulation items-center gap-2 px-1.5 py-1.5 text-xs text-muted-foreground transition-colors duration-150 hover:duration-0 hover:text-foreground motion-reduce:transition-none"
+          >
+            <Checkbox
+              id={enabledId}
+              checked={state.enabled}
+              disabled={setEnabled.isPending}
+              onCheckedChange={(checked) => void handleEnabledChange(checked)}
+            />
+            <span>Enabled</span>
+          </label>
+        </div>
       </div>
 
       {state.activeMemory ? (
-        <div className="flex flex-col gap-3">
+        <div className="divide-y divide-border border-t border-border">
           {state.pinned ? (
-            <section className="rounded-md border border-border bg-card p-3">
-              <h4 className="mb-1.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                Pinned Goal &amp; Constraints
+            <section className="py-3">
+              <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">
+                Pinned goal &amp; constraints
               </h4>
-              <div className="text-xs leading-relaxed">
+              <div className="max-w-[65ch] text-xs leading-relaxed">
                 <Markdown content={state.pinned} />
               </div>
             </section>
           ) : null}
 
           {state.brief ? (
-            <section className="rounded-md border border-border bg-card p-3">
-              <h4 className="mb-1.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                Active Working Brief (CP #{state.checkpointCount})
+            <section className="py-3">
+              <h4 className="mb-1.5 text-xs font-medium tabular-nums text-muted-foreground">
+                Active working brief (CP #{state.checkpointCount})
               </h4>
-              <div className="text-xs leading-relaxed">
+              <div className="max-w-[65ch] text-xs leading-relaxed">
                 <Markdown content={state.brief} />
               </div>
             </section>
           ) : null}
 
           {state.mechanicalFooter ? (
-            <section className="rounded-md border border-border bg-muted/30 p-3">
-              <h4 className="mb-1.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                Mechanical Ground Truth
+            <section className="py-3">
+              <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">
+                Mechanical ground truth
               </h4>
-              <div className="text-xs leading-relaxed">
+              <div className="max-w-[65ch] text-xs leading-relaxed text-muted-foreground">
                 <Markdown content={state.mechanicalFooter} />
               </div>
             </section>
           ) : null}
         </div>
       ) : (
-        <div className="rounded-md border border-border bg-muted/20 px-3 py-3 text-xs text-muted-foreground">
-          No active working memory yet. The agent can call{" "}
-          <code className="font-mono text-foreground">freehand_checkpoint</code>{" "}
-          at a phase boundary, or use{" "}
-          <strong className="text-foreground">Checkpoint Now</strong> when the
-          thread is idle.
+        <div className="border-t border-border py-4">
+          <p className="text-xs font-medium text-foreground">
+            No active working memory
+          </p>
+          <p className="mt-1 max-w-[65ch] text-xs leading-relaxed text-muted-foreground">
+            The agent can call{" "}
+            <code className="font-mono text-foreground">
+              freehand_checkpoint
+            </code>{" "}
+            at a phase boundary, or use{" "}
+            <strong className="font-medium text-foreground">
+              Checkpoint now
+            </strong>{" "}
+            when the thread is idle.
+          </p>
         </div>
       )}
 
       {state.checkpoints.length > 0 ? (
-        <section className="flex flex-col gap-1.5">
-          <h4 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            Checkpoint History (CP #1..#{state.checkpoints.length})
+        <section className="border-t border-border pt-3">
+          <h4 className="mb-2 text-xs font-medium tabular-nums text-muted-foreground">
+            Checkpoint history ({state.checkpoints.length})
           </h4>
-          <div className="flex flex-col gap-1.5">
+          <div className="divide-y divide-border overflow-hidden rounded-sm border border-border">
             {state.checkpoints.map((cp, index) => {
               const isOpen = Boolean(expandedCps[cp.cpNumber]);
               const prev = index > 0 ? state.checkpoints[index - 1] : undefined;
+              const panelId = `${historyId}-cp-${cp.cpNumber}`;
               return (
-                <div
-                  key={cp.cpNumber}
-                  className="rounded-md border border-border bg-card"
-                >
+                <div key={cp.cpNumber}>
                   <button
                     type="button"
                     aria-expanded={isOpen}
+                    aria-controls={panelId}
                     onClick={() => toggleCp(cp.cpNumber)}
-                    className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs hover:bg-muted/40"
+                    className="flex min-h-10 max-md:pointer-coarse:min-h-11 w-full cursor-pointer touch-manipulation items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors duration-150 hover:duration-0 hover:bg-muted/40 active:bg-muted/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset motion-reduce:transition-none"
                   >
-                    <span className="font-medium text-foreground">
-                      CP #{cp.cpNumber} · {formatTriggerLabel(cp.triggerKind)}
+                    <span className="flex min-w-0 items-center gap-1.5 font-medium tabular-nums text-foreground">
+                      <Icon
+                        name="ChevronRight"
+                        aria-hidden="true"
+                        className={`size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 ease-out motion-reduce:transition-none ${isOpen ? "rotate-90" : ""}`}
+                      />
+                      <span className="truncate">
+                        CP #{cp.cpNumber} · {formatTriggerLabel(cp.triggerKind)}
+                      </span>
                     </span>
-                    <span className="tabular-nums text-muted-foreground">
+                    <span className="shrink-0 tabular-nums text-muted-foreground">
                       {formatTokenDelta(cp, prev)} · clear #{cp.clearSeq}
                     </span>
                   </button>
                   {isOpen ? (
-                    <div className="flex flex-col gap-2 border-t border-border px-3 py-2.5 text-xs">
+                    <div
+                      id={panelId}
+                      className="flex flex-col gap-2.5 border-t border-border bg-muted/20 px-3 py-2.5 text-xs"
+                    >
                       {cp.pinned ? (
-                        <div>
+                        <div className="max-w-[65ch] leading-relaxed">
                           <div className="mb-1 font-medium text-muted-foreground">
                             Pinned
                           </div>
                           <Markdown content={cp.pinned} />
                         </div>
                       ) : null}
-                      <div>
+                      <div className="max-w-[65ch] leading-relaxed">
                         <div className="mb-1 font-medium text-muted-foreground">
                           Brief
                         </div>
                         <Markdown content={cp.brief} />
                       </div>
-                      <div>
+                      <div className="max-w-[65ch] leading-relaxed">
                         <div className="mb-1 font-medium text-muted-foreground">
-                          Mechanical Footer
+                          Mechanical footer
                         </div>
                         <Markdown content={cp.mechanicalFooter} />
                       </div>
@@ -325,16 +429,14 @@ function WorkingMemoryInspectorBody({
 
 function FreehandCardRow({ threadId }: ExperimentalThreadContextCardProps) {
   const [open, setOpen] = useState(false);
+  const lastTriggerRef = useRef<HTMLElement | null>(null);
   const { thread } = experimental_useThread(threadId);
   const query = experimental_useRpcQuery({
     contract: appRpcContract,
     method: "getThreadState",
     input: { threadId },
   });
-  const triggerCheckpoint = experimental_useRpcMutation({
-    contract: appRpcContract,
-    method: "triggerCheckpoint",
-  });
+  const triggerCheckpoint = useTriggerCheckpoint(threadId);
 
   const state = query.data;
   if (!state) return null;
@@ -347,68 +449,88 @@ function FreehandCardRow({ threadId }: ExperimentalThreadContextCardProps) {
     state.enabled &&
     threadStatus === "idle";
 
-  async function runQuickAction(recover: boolean) {
-    try {
-      const res = await triggerCheckpoint.mutate({ threadId, recover });
-      toast.success(res.message);
-    } catch (error) {
-      experimental_showErrorToast({
-        error,
-        fallbackMessage: recover
-          ? "Failed to recover context overflow"
-          : "Failed to trigger FreeHand checkpoint",
-      });
-    }
-  }
-
   const actionControl = showRecover ? (
     <Button
       size="sm"
       variant="outline"
-      className="h-6 px-2 text-xs"
+      className="relative h-6 px-2 text-xs before:absolute before:-inset-y-2.5 before:-inset-x-1"
       disabled={triggerCheckpoint.isPending}
-      onClick={() => void runQuickAction(true)}
+      onClick={() => void triggerCheckpoint.trigger(true)}
     >
-      Recover
+      {triggerCheckpoint.isPending ? "Recovering…" : "Recover"}
     </Button>
   ) : showCheckpoint ? (
     <Button
       size="sm"
       variant="outline"
-      className="h-6 px-2 text-xs"
+      className="relative h-6 px-2 text-xs before:absolute before:-inset-y-2.5 before:-inset-x-1"
       disabled={triggerCheckpoint.isPending}
-      onClick={() => void runQuickAction(false)}
+      onClick={() => void triggerCheckpoint.trigger(false)}
     >
-      Checkpoint
+      {triggerCheckpoint.isPending ? "Starting…" : "Checkpoint"}
     </Button>
   ) : undefined;
 
-  const trailingText =
-    state.isBlackholeRunning
-      ? "Paused"
-      : !state.enabled
-        ? "Off"
-        : state.lastUsedTokens > 0 && state.effectiveCeilingTokens
+  const rowLabel =
+    state.enabled && !state.isBlackholeRunning && state.checkpointCount > 0 ? (
+      <span className="tabular-nums">
+        FreeHand · CP #{state.checkpointCount}
+      </span>
+    ) : (
+      "FreeHand"
+    );
+
+  const trailingText = state.isBlackholeRunning
+    ? "Paused"
+    : !state.enabled
+      ? "Off"
+      : state.lastUsedTokens > 0
+        ? state.effectiveCeilingTokens
           ? `${formatCompactTokens(state.lastUsedTokens)} / ${formatCompactTokens(state.effectiveCeilingTokens)}`
-          : state.checkpointCount > 0
-            ? `CP #${state.checkpointCount}`
+          : formatCompactTokens(state.lastUsedTokens)
+        : state.pendingCheckpoint
+          ? "Staged"
+          : state.checkpointCount === 0
+            ? "Ready"
             : undefined;
 
   return (
     <>
       <ThreadContextCardRow
-        label={formatStatusLabel(state)}
-        trailing={trailingText}
+        icon="Gauge"
+        label={rowLabel}
+        trailing={
+          trailingText ? (
+            <span className="tabular-nums">{trailingText}</span>
+          ) : undefined
+        }
         action={actionControl}
-        title="Inspect FreeHand working memory"
-        onClick={() => setOpen(true)}
+        title={formatStatusLabel(state)}
+        onClick={() => {
+          lastTriggerRef.current =
+            document.activeElement instanceof HTMLElement
+              ? document.activeElement
+              : null;
+          setOpen(true);
+        }}
       />
 
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent className="max-h-[80vh] max-w-2xl overflow-y-auto">
+        <DialogContent
+          className="max-h-[80dvh] max-w-2xl overflow-y-auto"
+          onCloseAutoFocus={(event) => {
+            const el = lastTriggerRef.current;
+            if (el && el.isConnected) {
+              event.preventDefault();
+              el.focus();
+            }
+          }}
+        >
           <DialogHeader>
-            <DialogTitle>FreeHand Working Memory</DialogTitle>
-            <DialogDescription>{formatStatusLabel(state)}</DialogDescription>
+            <DialogTitle>FreeHand working memory</DialogTitle>
+            <DialogDescription className="tabular-nums">
+              {formatStatusDetails(state)}
+            </DialogDescription>
           </DialogHeader>
           <WorkingMemoryInspectorBody
             state={state}
@@ -440,7 +562,7 @@ function FreehandBannerSummary({
       type="button"
       aria-expanded={isExpanded}
       onClick={onToggle}
-      className="inline-flex items-center gap-1.5 truncate text-xs text-muted-foreground hover:text-foreground"
+      className="relative inline-flex min-w-0 max-w-full cursor-pointer touch-manipulation items-center gap-1.5 rounded-sm text-xs text-muted-foreground transition-[color,transform] duration-150 ease-out hover:text-foreground active:scale-[0.98] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring motion-reduce:transition-none motion-reduce:active:scale-100 before:absolute before:-inset-y-3.5 before:-inset-x-1.5"
     >
       <span className="truncate tabular-nums">{formatStatusLabel(state)}</span>
     </button>
@@ -456,44 +578,31 @@ function FreehandBannerAction({
     method: "getThreadState",
     input: { threadId },
   });
-  const triggerCheckpoint = experimental_useRpcMutation({
-    contract: appRpcContract,
-    method: "triggerCheckpoint",
-  });
+  const triggerCheckpoint = useTriggerCheckpoint(threadId);
 
   const state = query.data;
   if (!state || state.isBlackholeRunning) return null;
 
   const showRecover = state.canRecoverOverflow;
-  const showCheckpoint = !showRecover && state.enabled && thread?.status === "idle";
+  const showCheckpoint =
+    !showRecover && state.enabled && thread?.status === "idle";
   if (!showRecover && !showCheckpoint) return null;
-
-  async function runAction() {
-    try {
-      const res = await triggerCheckpoint.mutate({
-        threadId,
-        recover: showRecover,
-      });
-      toast.success(res.message);
-    } catch (error) {
-      experimental_showErrorToast({
-        error,
-        fallbackMessage: showRecover
-          ? "Failed to recover context overflow"
-          : "Failed to trigger FreeHand checkpoint",
-      });
-    }
-  }
 
   return (
     <Button
       size="sm"
       variant="outline"
-      className="h-6 px-2 text-xs"
+      className="relative h-6 px-2 text-xs before:absolute before:-inset-y-2.5 before:-inset-x-1"
       disabled={triggerCheckpoint.isPending}
-      onClick={() => void runAction()}
+      onClick={() => void triggerCheckpoint.trigger(showRecover)}
     >
-      {showRecover ? "Recover" : "Checkpoint"}
+      {triggerCheckpoint.isPending
+        ? showRecover
+          ? "Recovering…"
+          : "Starting…"
+        : showRecover
+          ? "Recover"
+          : "Checkpoint"}
     </Button>
   );
 }
@@ -514,16 +623,16 @@ function FreehandBannerDetails({
   if (!isExpanded || !query.data) return null;
 
   return (
-    <div className="flex flex-col gap-3 rounded-md border border-border bg-card p-3">
+    <div className="flex flex-col gap-3 rounded-lg border border-border bg-card p-3">
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-medium text-foreground">
-          FreeHand Working Memory
+          FreeHand working memory
         </span>
         <button
           ref={collapseRef}
           type="button"
           onClick={onToggle}
-          className="text-xs text-muted-foreground hover:text-foreground"
+          className="relative cursor-pointer touch-manipulation rounded-sm px-1.5 py-0.5 text-xs text-muted-foreground transition-[color,transform] duration-150 ease-out hover:text-foreground active:scale-[0.97] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring motion-reduce:transition-none motion-reduce:active:scale-100 before:absolute before:-inset-y-3 before:-inset-x-2"
         >
           Hide
         </button>

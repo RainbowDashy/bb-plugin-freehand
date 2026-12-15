@@ -10,7 +10,7 @@ import {
   makeThreadResponse,
   makeTurnFailedEvent,
 } from "@get-bb/plugin-sdk/testing";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
   appRpcContract,
@@ -38,6 +38,11 @@ interface TestEnv {
   queuedMessages: Array<ReturnType<typeof makeQueueEntry>>;
   blackholeEnabled: boolean;
   systemSubscribers: Array<(ev: { entity: "system"; type: "changed"; changes: readonly string[] }) => void>;
+  environmentSubscribers: Array<(ev: { entity: "environment"; type: "changed"; id?: string; changes: readonly string[] }) => void>;
+  projectSubscribers: Array<(ev: { entity: "project"; type: "changed"; id?: string; changes: readonly string[] }) => void>;
+  envPath: string;
+  envGetCalls: number;
+  projectsListCalls: number;
   pushEvent(threadId: string, event: Omit<ThreadEventRow, "id" | "seq" | "threadId" | "createdAt">): ThreadEventRow;
   hostCalls: Array<{ method: string; input: unknown; hostId: string }>;
 }
@@ -53,6 +58,11 @@ async function setupServer(options?: {
     queuedMessages: [],
     blackholeEnabled: options?.blackholeEnabled ?? false,
     systemSubscribers: [],
+    environmentSubscribers: [],
+    projectSubscribers: [],
+    envPath: "/repo",
+    envGetCalls: 0,
+    projectsListCalls: 0,
     hostCalls: [],
     pushEvent(threadId, partial) {
       const seq = this.nextSeq++;
@@ -112,6 +122,12 @@ async function setupServer(options?: {
       subscribe: ((args: { event: string; callback: (ev: unknown) => void }) => {
         if (args.event === "system:changed") {
           env.systemSubscribers.push(args.callback as TestEnv["systemSubscribers"][number]);
+        } else if (args.event === "environment:changed") {
+          env.environmentSubscribers.push(
+            args.callback as TestEnv["environmentSubscribers"][number],
+          );
+        } else if (args.event === "project:changed") {
+          env.projectSubscribers.push(args.callback as TestEnv["projectSubscribers"][number]);
         }
         return () => {};
       }) as never,
@@ -127,7 +143,10 @@ async function setupServer(options?: {
         list: async () => [host],
       },
       projects: {
-        list: async () => [],
+        list: async () => {
+          env.projectsListCalls += 1;
+          return [];
+        },
       },
       system: {
         machineEnvironment: async () =>
@@ -137,7 +156,10 @@ async function setupServer(options?: {
           }) as never,
       },
       environments: {
-        get: async () => ({ id: "env_1", hostId: "host_1", path: "/repo" }) as never,
+        get: async () => {
+          env.envGetCalls += 1;
+          return { id: "env_1", hostId: "host_1", path: env.envPath } as never;
+        },
       },
       threads: {
         get: async ({ threadId }) =>
@@ -214,7 +236,6 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
         /^class-variance-authority$/,
         /^clsx$/,
         /^tailwind-merge$/,
-        /^vaul$/,
         /^better-sqlite3$/,
         /^vitest(\/|$)/,
         /^react/,
@@ -708,5 +729,128 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
       await harness.behavior.callRpc("getThreadState", { threadId: "thr_warm" }),
     );
     expect(warmState.checkpoints[0]?.triggerKind).toBe("user_warm");
+  });
+
+  it("refreshes envCache on environment:changed and 30s TTL expiry, and caches scanned project env dirs", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    const svc = harness.behavior.runService("startup-reconcile");
+    await svc.done;
+
+    let fakeNow = Date.now();
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+
+    try {
+      const makeFileChange = (filePath: string) => ({
+        scope: { kind: "turn", turnId: "t1" },
+        type: "item/completed",
+        data: {
+          providerThreadId: "prov_root_1",
+          item: {
+            type: "fileChange",
+            id: `fc_${filePath}`,
+            status: "completed",
+            approvalStatus: null,
+            changes: [{ kind: "update", path: filePath, diff: "+ok" }],
+          },
+        },
+      });
+
+      env.envPath = "/repo-v1";
+      env.pushEvent("thr_env", makeFileChange("/repo-v1/src/a.ts") as never);
+      await harness.behavior.emitThreadEvent("experimental_thread.events", {
+        thread: makeThreadResponse({ id: "thr_env", projectId: "proj_1", environmentId: "env_1" }),
+        sequence: env.nextSeq - 1,
+      });
+      expect(env.envGetCalls).toBe(1);
+
+      // Within TTL: reuses cached environment info
+      env.pushEvent("thr_env", makeFileChange("/repo-v1/src/b.ts") as never);
+      await harness.behavior.emitThreadEvent("experimental_thread.events", {
+        thread: makeThreadResponse({ id: "thr_env", projectId: "proj_1", environmentId: "env_1" }),
+        sequence: env.nextSeq - 1,
+      });
+      expect(env.envGetCalls).toBe(1);
+
+      // environment:changed evicts env_1 immediately
+      env.envPath = "/repo-v2";
+      for (const cb of env.environmentSubscribers) {
+        cb({ entity: "environment", type: "changed", id: "env_1", changes: [] });
+      }
+      env.pushEvent("thr_env", makeFileChange("/repo-v2/src/c.ts") as never);
+      await harness.behavior.emitThreadEvent("experimental_thread.events", {
+        thread: makeThreadResponse({ id: "thr_env", projectId: "proj_1", environmentId: "env_1" }),
+        sequence: env.nextSeq - 1,
+      });
+      expect(env.envGetCalls).toBe(2);
+
+      // Advancing past 30s TTL refreshes env_1 even without an event
+      fakeNow += 31_000;
+      env.envPath = "/repo-v3";
+      env.pushEvent("thr_env", makeFileChange("/repo-v3/src/d.ts") as never);
+      await harness.behavior.emitThreadEvent("experimental_thread.events", {
+        thread: makeThreadResponse({ id: "thr_env", projectId: "proj_1", environmentId: "env_1" }),
+        sequence: env.nextSeq - 1,
+      });
+      expect(env.envGetCalls).toBe(3);
+
+      const touched = await harness.behavior.callAgentTool(
+        "freehand_recall",
+        { query: "mode:touched" },
+        { threadId: "thr_env", projectId: "proj_1" },
+      );
+      expect(String(touched)).toContain("src/a.ts");
+      expect(String(touched)).toContain("src/c.ts");
+      expect(String(touched)).toContain("src/d.ts");
+
+      // Repeated status checks within 30s reuse cached scanned project dirs
+      const beforeStatusCalls = env.projectsListCalls;
+      await harness.behavior.runCli(["status"]);
+      await harness.behavior.runCli(["status"]);
+      expect(env.projectsListCalls).toBe(beforeStatusCalls + 1);
+
+      // project:changed invalidates the scanned env cache
+      for (const cb of env.projectSubscribers) {
+        cb({ entity: "project", type: "changed", id: "proj_1", changes: [] });
+      }
+      await harness.behavior.runCli(["status"]);
+      expect(env.projectsListCalls).toBe(beforeStatusCalls + 2);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("clears warm_checkpoint_requested when forgetWorkingMemory runs", async () => {
+    const { harness } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    await harness.behavior.callRpc("triggerCheckpoint", {
+      threadId: "thr_forget_warm",
+      recover: false,
+    });
+    await harness.behavior.callRpc("forgetWorkingMemory", {
+      threadId: "thr_forget_warm",
+    });
+
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Agent-initiated checkpoint after forget" },
+      { threadId: "thr_forget_warm", projectId: "proj_1" },
+    );
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_forget_warm",
+        projectId: "proj_1",
+        environmentId: "env_1",
+      }),
+      lastAssistantText: "Done.",
+    });
+
+    const state = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_forget_warm" }),
+    );
+    expect(state.checkpoints).toHaveLength(1);
+    expect(state.checkpoints[0]?.triggerKind).toBe("agent");
   });
 });
