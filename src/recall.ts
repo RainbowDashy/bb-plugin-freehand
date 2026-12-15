@@ -27,6 +27,7 @@ export const FREEHAND_MIGRATIONS: readonly string[] = [
     applied_at_clear_seq INTEGER NOT NULL DEFAULT 0,
     auto_continue_chain INTEGER NOT NULL DEFAULT 0,
     overflow_recovered_since_idle INTEGER NOT NULL DEFAULT 0,
+    warm_checkpoint_requested INTEGER NOT NULL DEFAULT 0,
     pending_checkpoint INTEGER NOT NULL DEFAULT 0,
     staged_pinned TEXT,
     staged_brief TEXT,

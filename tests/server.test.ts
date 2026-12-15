@@ -685,5 +685,24 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
     const uninstallOut = await harness.behavior.runCli(["hooks", "uninstall"]);
     expect(uninstallOut.exitCode).toBe(0);
     expect(uninstallOut.stdout).toContain("uninstalled");
+
+    // Warm manual checkpoint records triggerKind === "user_warm"
+    await harness.behavior.callRpc("triggerCheckpoint", {
+      threadId: "thr_warm",
+      recover: false,
+    });
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Manual warm brief" },
+      { threadId: "thr_warm", projectId: "proj_1" },
+    );
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "thr_warm", projectId: "proj_1", environmentId: "env_1" }),
+      lastAssistantText: "Done.",
+    });
+    const warmState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_warm" }),
+    );
+    expect(warmState.checkpoints[0]?.triggerKind).toBe("user_warm");
   });
 });

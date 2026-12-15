@@ -327,10 +327,10 @@ function main() {
       : 0;
 
   const isAgy =
-    input.transcriptPath !== undefined ||
-    input.invocationNum !== undefined ||
-    input.conversationId !== undefined ||
-    session.providerId === "antigravity-plus";
+    session.providerId === "antigravity-plus" ||
+    (typeof input.transcriptPath === "string" && input.transcriptPath.length > 0) ||
+    typeof input.invocationNum === "number" ||
+    typeof input.conversationId === "string";
 
   if (isAgy) {
     const invocationNum = Number(input.invocationNum ?? 0);
@@ -379,7 +379,10 @@ function main() {
   }
 
   const isClaude =
-    input.transcript_path !== undefined || session.providerId === "claude-code";
+    session.providerId === "claude-code" ||
+    (session.providerId !== "codex" &&
+      typeof input.transcript_path === "string" &&
+      input.transcript_path.length > 0);
 
   if (isClaude) {
     const { base, trailingDelta, cached } = estimateClaudeTokens(

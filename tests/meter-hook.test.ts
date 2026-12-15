@@ -266,11 +266,12 @@ describe("meter-hook.mjs subprocess execution", () => {
     expect(
       runHook(hookPath, {
         session_id: "codex_zero",
+        transcript_path: null,
         tool_response: "hello",
       }),
     ).toEqual({});
 
-    // Non-zero base with burst accumulation across calls at the same base
+    // Non-zero base with burst accumulation across calls at the same base (including Codex's nullable transcript_path: null)
     writeSession("codex_1", {
       providerId: "codex",
       modelContextWindow: 258_400,
@@ -284,6 +285,7 @@ describe("meter-hook.mjs subprocess execution", () => {
     // Call 1 emits due to initial jump from 0 -> 50k
     const c1 = runHook(hookPath, {
       session_id: "codex_1",
+      transcript_path: null,
       tool_response: "small",
     });
     expect((c1.hookSpecificOutput as { additionalContext: string }).additionalContext).toContain(

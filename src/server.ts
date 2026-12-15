@@ -91,6 +91,7 @@ interface ThreadStateRow {
   applied_at_clear_seq: number;
   auto_continue_chain: number;
   overflow_recovered_since_idle: number;
+  warm_checkpoint_requested: number;
   pending_checkpoint: number;
   staged_pinned: string | null;
   staged_brief: string | null;
@@ -1083,6 +1084,15 @@ export default async function plugin(bb: BbPluginApi) {
       });
     }
 
+    ensureThreadStateRow({
+      threadId: thread.id,
+      projectId: thread.projectId,
+      providerId: thread.providerId,
+    });
+    db.prepare(
+      `UPDATE thread_state SET warm_checkpoint_requested = 1, updated_at_ms = ? WHERE thread_id = ?`,
+    ).run(Date.now(), threadId);
+
     await bb.sdk.threads.send({
       threadId,
       mode: "start",
@@ -1401,6 +1411,11 @@ export default async function plugin(bb: BbPluginApi) {
 
       const state = getThreadState(db, thread.id) ?? syncedState;
       if (state.pending_checkpoint !== 1 || !state.staged_brief) {
+        if (state.warm_checkpoint_requested === 1) {
+          db.prepare(
+            `UPDATE thread_state SET warm_checkpoint_requested = 0, updated_at_ms = ? WHERE thread_id = ?`,
+          ).run(Date.now(), thread.id);
+        }
         bb.rpc.experimental_invalidate([`freehand:thread:${thread.id}`]);
         return;
       }
@@ -1443,6 +1458,7 @@ export default async function plugin(bb: BbPluginApi) {
         db.prepare(
           `UPDATE thread_state
            SET pending_checkpoint = 0,
+               warm_checkpoint_requested = 0,
                staged_pinned = NULL,
                staged_brief = NULL,
                staged_next_step = NULL,
@@ -1498,12 +1514,15 @@ export default async function plugin(bb: BbPluginApi) {
         ? state.auto_continue_chain + 1
         : state.auto_continue_chain;
 
+      const triggerKind: CheckpointRow["trigger_kind"] =
+        state.warm_checkpoint_requested === 1 ? "user_warm" : "agent";
+
       const commitTx = db.transaction(() => {
         db.prepare(
           `INSERT INTO checkpoints (
              thread_id, cp_number, created_at_ms, staged_at_seq, clear_seq,
              tokens_before, pinned, brief, mechanical_footer, next_step, trigger_kind
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'agent')`,
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
           thread.id,
           nextCpNumber,
@@ -1515,6 +1534,7 @@ export default async function plugin(bb: BbPluginApi) {
           state.staged_brief,
           footer,
           nextStepToSend,
+          triggerKind,
         );
 
         db.prepare(
@@ -1527,6 +1547,7 @@ export default async function plugin(bb: BbPluginApi) {
                applied_at_clear_seq = ?,
                last_indexed_seq = MAX(last_indexed_seq, ?),
                auto_continue_chain = ?,
+               warm_checkpoint_requested = 0,
                pending_checkpoint = 0,
                staged_pinned = NULL,
                staged_brief = NULL,
@@ -1595,6 +1616,7 @@ export default async function plugin(bb: BbPluginApi) {
           db.prepare(
             `UPDATE thread_state
              SET pending_checkpoint = 0,
+                 warm_checkpoint_requested = 0,
                  staged_pinned = NULL,
                  staged_brief = NULL,
                  staged_next_step = NULL,
