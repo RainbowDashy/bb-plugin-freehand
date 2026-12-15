@@ -1,6 +1,14 @@
 # `bb-plugin-freehand`
 
-Factual mid-turn context meter, model-authored working-memory checkpoints, and lossless SQLite FTS5 recall for [BB](https://getbb.app).
+Factual mid-turn context meter, model-authored working-memory checkpoints, and lossless SQLite FTS5 recall for [BB](https://getbb.app)—inspired by [microsoft/FreeHand](https://github.com/microsoft/FreeHand), built for native AI CLIs (`antigravity-plus` / `agy`, `claude-code`, `codex`).
+
+> **Note:** Mutually exclusive with `bb-plugin-blackhole` (`bb plugin disable blackhole` before activating).
+
+## Install
+
+```bash
+bb plugin install git:https://github.com/RainbowDashy/bb-plugin-freehand.git@main
+```
 
 See [`docs/design.md`](docs/design.md) for the complete architecture and lifecycle specification.
 
