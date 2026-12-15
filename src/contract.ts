@@ -30,6 +30,8 @@ export const hostContract = defineRpcContract({
         geminiDirs: z.array(z.string()),
         claudeDirs: z.array(z.string()),
         codexHomes: z.array(z.string()),
+        piAgentDirs: z.array(z.string()),
+        ompAgentDirs: z.array(z.string()),
       })
       .strict(),
     output: z
@@ -38,6 +40,8 @@ export const hostContract = defineRpcContract({
         agyPaths: z.array(z.string()),
         claudePaths: z.array(z.string()),
         codexPaths: z.array(z.string()),
+        piPaths: z.array(z.string()),
+        ompPaths: z.array(z.string()),
         sweptSessionFiles: z.number().int().nonnegative(),
       })
       .strict(),
@@ -70,6 +74,8 @@ export const hostContract = defineRpcContract({
         geminiDirs: z.array(z.string()),
         claudeDirs: z.array(z.string()),
         codexHomes: z.array(z.string()),
+        piAgentDirs: z.array(z.string()),
+        ompAgentDirs: z.array(z.string()),
       })
       .strict(),
     output: z
@@ -79,6 +85,8 @@ export const hostContract = defineRpcContract({
         agyInstalled: z.boolean(),
         claudeInstalled: z.boolean(),
         codexInstalled: z.boolean(),
+        piInstalled: z.boolean(),
+        ompInstalled: z.boolean(),
       })
       .strict(),
   },

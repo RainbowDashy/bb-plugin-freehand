@@ -1,6 +1,6 @@
 # bb-plugin-freehand
 
-Context management for [BB](https://getbb.app) threads running Antigravity (`agy`), Claude Code, and Codex, inspired by [microsoft/FreeHand](https://github.com/microsoft/FreeHand).
+Context management for [BB](https://getbb.app) threads running Antigravity (`agy`), Claude Code, Codex, Pi, and OMP (`acp-omp`), inspired by [microsoft/FreeHand](https://github.com/microsoft/FreeHand).
 
 Most coding agents run blind until their context window hits 80 to 95 percent full. Then the CLI triggers automatic compaction, often right in the middle of a refactor, and replaces the conversation with a generic summary that drops details you cared about.
 
@@ -25,7 +25,7 @@ Every 5 model steps (or right after a tool dumps 20k+ tokens of output), a local
 [meter] step 10 | ctx 163.5k / 512k auto-compact (1.05M max) | cached 96% | CP #1 | 6.4m
 ```
 
-Appending at the tail keeps the prompt prefix cache intact, adds no chat bubbles to your BB timeline, and does nothing when you run `agy`, `claude`, or `codex` in a terminal outside BB.
+Appending at the tail keeps the prompt prefix cache intact, adds no chat bubbles to your BB timeline, and does nothing when you run `agy`, `claude`, `codex`, `pi`, or `omp` in a terminal outside BB.
 
 ### Model-written checkpoints (`freehand_checkpoint`)
 
@@ -69,7 +69,7 @@ Configure in `Settings -> Installed plugins -> FreeHand` or with `bb plugin conf
 | Setting | Default | What it controls |
 | --- | --- | --- |
 | `enabledByDefault` | `true` | Enable FreeHand on new main threads unless turned off per thread. |
-| `passiveMeterHooks` | `true` | Keep `agy`, `claude-code`, and `codex` meter hooks installed on connected hosts. |
+| `passiveMeterHooks` | `true` | Keep `agy`, `claude-code`, `codex`, `pi`, and `omp` meter hooks/extensions installed on connected hosts. |
 | `meterStepInterval` | `5` | Steps between `[meter]` updates (`1` to `50`; `1` emits every step). |
 | `maxAutoCheckpoints` | `3` | Unattended `next_step` checkpoint hops allowed before pausing for you. |
 | `allowSmallModels` | `false` | Also expose `freehand_checkpoint` to smaller fast models (`haiku`, `flash`, `mini`, `luna`). |

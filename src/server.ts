@@ -366,7 +366,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   function recordProfileDir(
     hostId: string,
-    kind: "gemini" | "claude" | "codex",
+    kind: "gemini" | "claude" | "codex" | "pi" | "omp",
     dirPath: string,
   ): boolean {
     const trimmed = dirPath.trim();
@@ -384,10 +384,14 @@ export default async function plugin(bb: BbPluginApi) {
     geminiDirs: string[];
     claudeDirs: string[];
     codexHomes: string[];
+    piAgentDirs: string[];
+    ompAgentDirs: string[];
   }> {
     const gemini = new Set<string>(["~/.gemini"]);
     const claude = new Set<string>(["~/.claude"]);
     const codex = new Set<string>(["~/.codex"]);
+    const pi = new Set<string>(["~/.pi/agent"]);
+    const omp = new Set<string>(["~/.omp/agent"]);
 
     const stored = db
       .prepare(`SELECT kind, dir_path FROM host_profile_dirs WHERE host_id = ?`)
@@ -396,6 +400,8 @@ export default async function plugin(bb: BbPluginApi) {
       if (row.kind === "gemini") gemini.add(row.dir_path);
       else if (row.kind === "claude") claude.add(row.dir_path);
       else if (row.kind === "codex") codex.add(row.dir_path);
+      else if (row.kind === "pi") pi.add(row.dir_path);
+      else if (row.kind === "omp") omp.add(row.dir_path);
     }
 
     const collectVars = (
@@ -404,9 +410,18 @@ export default async function plugin(bb: BbPluginApi) {
       if (!vars) return;
       for (const entry of vars) {
         if (typeof entry.value !== "string" || !entry.value.trim()) continue;
-        if (entry.name === "BB_ANTIGRAVITY_GEMINI_DIR") gemini.add(entry.value.trim());
-        else if (entry.name === "CLAUDE_CONFIG_DIR") claude.add(entry.value.trim());
-        else if (entry.name === "CODEX_HOME") codex.add(entry.value.trim());
+        const val = entry.value.trim();
+        if (entry.name === "BB_ANTIGRAVITY_GEMINI_DIR") gemini.add(val);
+        else if (entry.name === "CLAUDE_CONFIG_DIR") claude.add(val);
+        else if (entry.name === "CODEX_HOME") codex.add(val);
+        else if (entry.name === "PI_CODING_AGENT_DIR") pi.add(val);
+        else if (
+          (entry.name === "OMP_PROFILE" || entry.name === "PI_PROFILE") &&
+          val !== "default" &&
+          /^[A-Za-z0-9_-]+$/.test(val)
+        ) {
+          omp.add(`~/.omp/profiles/${val}/agent`);
+        }
       }
     };
 
@@ -436,6 +451,8 @@ export default async function plugin(bb: BbPluginApi) {
       geminiDirs: Array.from(gemini),
       claudeDirs: Array.from(claude),
       codexHomes: Array.from(codex),
+      piAgentDirs: Array.from(pi),
+      ompAgentDirs: Array.from(omp),
     };
   }
 
@@ -448,6 +465,8 @@ export default async function plugin(bb: BbPluginApi) {
         geminiDirs: dirs.geminiDirs,
         claudeDirs: dirs.claudeDirs,
         codexHomes: dirs.codexHomes,
+        piAgentDirs: dirs.piAgentDirs,
+        ompAgentDirs: dirs.ompAgentDirs,
       },
       { hostId },
     );
@@ -725,23 +744,42 @@ export default async function plugin(bb: BbPluginApi) {
           if (state.host_id) {
             for (const entry of ev.data.entries) {
               if (!entry.value) continue;
+              const trimmed = entry.value.trim();
+              if (!trimmed) continue;
               if (entry.name === "BB_ANTIGRAVITY_GEMINI_DIR") {
                 discoveredNewProfileDir ||= recordProfileDir(
                   state.host_id,
                   "gemini",
-                  entry.value,
+                  trimmed,
                 );
               } else if (entry.name === "CLAUDE_CONFIG_DIR") {
                 discoveredNewProfileDir ||= recordProfileDir(
                   state.host_id,
                   "claude",
-                  entry.value,
+                  trimmed,
                 );
               } else if (entry.name === "CODEX_HOME") {
                 discoveredNewProfileDir ||= recordProfileDir(
                   state.host_id,
                   "codex",
-                  entry.value,
+                  trimmed,
+                );
+              } else if (entry.name === "PI_CODING_AGENT_DIR") {
+                const targetKind = state.provider_id?.includes("omp") ? "omp" : "pi";
+                discoveredNewProfileDir ||= recordProfileDir(
+                  state.host_id,
+                  targetKind,
+                  trimmed,
+                );
+              } else if (
+                (entry.name === "OMP_PROFILE" || entry.name === "PI_PROFILE") &&
+                trimmed !== "default" &&
+                /^[A-Za-z0-9_-]+$/.test(trimmed)
+              ) {
+                discoveredNewProfileDir ||= recordProfileDir(
+                  state.host_id,
+                  "omp",
+                  `~/.omp/profiles/${trimmed}/agent`,
                 );
               }
             }
@@ -1770,6 +1808,8 @@ export default async function plugin(bb: BbPluginApi) {
               agyInstalled: boolean;
               claudeInstalled: boolean;
               codexInstalled: boolean;
+              piInstalled: boolean;
+              ompInstalled: boolean;
             }> = [];
 
             try {
@@ -1787,6 +1827,8 @@ export default async function plugin(bb: BbPluginApi) {
                     agyInstalled: st.agyInstalled,
                     claudeInstalled: st.claudeInstalled,
                     codexInstalled: st.codexInstalled,
+                    piInstalled: st.piInstalled,
+                    ompInstalled: st.ompInstalled,
                   });
                 } catch {
                   // Skip unreachable host during status check.
@@ -1859,7 +1901,7 @@ export default async function plugin(bb: BbPluginApi) {
             if (hostHooks.length > 0) {
               for (const h of hostHooks) {
                 lines.push(
-                  `Host ${h.name} (${h.hostId}): hook=${h.hookFileExists ? "ready" : "missing"} agy=${h.agyInstalled ? "on" : "off"} claude=${h.claudeInstalled ? "on" : "off"} codex=${h.codexInstalled ? "on" : "off"}`,
+                  `Host ${h.name} (${h.hostId}): hook=${h.hookFileExists ? "ready" : "missing"} agy=${h.agyInstalled ? "on" : "off"} claude=${h.claudeInstalled ? "on" : "off"} codex=${h.codexInstalled ? "on" : "off"} pi=${h.piInstalled ? "on" : "off"} omp=${h.ompInstalled ? "on" : "off"}`,
                 );
               }
             }

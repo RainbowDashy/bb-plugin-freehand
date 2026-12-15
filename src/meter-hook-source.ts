@@ -501,3 +501,340 @@ try {
   writeJson({});
 }
 `;
+
+export function buildPiOmpExtensionSource(sessionsDir: string): string {
+  return `// Managed by bb-plugin-freehand. Passive mid-turn [meter] extension for Pi and OMP.
+import fs from "node:fs";
+import path from "node:path";
+
+const SESSIONS_DIR = ${JSON.stringify(sessionsDir)};
+const STALE_MS = 24 * 3600 * 1000;
+const SPIKE_DELTA_TOKENS = 20_000;
+
+function formatCompactTokens(tokens) {
+  if (tokens >= 1_000_000) {
+    const val = tokens / 1_000_000;
+    return (val >= 10 ? val.toFixed(1) : val.toFixed(2).replace(/\\.?0+$/, "")) + "M";
+  }
+  if (tokens >= 1_000) {
+    const val = tokens / 1_000;
+    return val.toFixed(1).replace(/\\.0$/, "") + "k";
+  }
+  return String(Math.max(0, Math.round(tokens)));
+}
+
+function formatElapsed(elapsedMs) {
+  const seconds = Math.max(0, elapsedMs) / 1000;
+  if (seconds < 60) return Math.round(seconds) + "s";
+  return (seconds / 60).toFixed(1) + "m";
+}
+
+function formatMeterLine({
+  step,
+  usedTokens,
+  effectiveCeilingTokens,
+  modelContextWindow,
+  cachedInputTokens,
+  checkpointCount,
+  elapsedMs,
+}) {
+  const usedStr = formatCompactTokens(usedTokens);
+  let ctxPart;
+  if (effectiveCeilingTokens > 0 && modelContextWindow > effectiveCeilingTokens) {
+    ctxPart =
+      "ctx " +
+      usedStr +
+      " / " +
+      formatCompactTokens(effectiveCeilingTokens) +
+      " auto-compact (" +
+      formatCompactTokens(modelContextWindow) +
+      " max)";
+  } else if (effectiveCeilingTokens > 0) {
+    const pct = Math.min(999, Math.round((usedTokens / effectiveCeilingTokens) * 100));
+    ctxPart = "ctx " + usedStr + " / " + formatCompactTokens(effectiveCeilingTokens) + " (" + pct + "%)";
+  } else {
+    ctxPart = "ctx " + usedStr;
+  }
+
+  const cachePct =
+    usedTokens > 0
+      ? Math.min(100, Math.max(0, Math.round((cachedInputTokens / usedTokens) * 100)))
+      : 0;
+
+  return (
+    "[meter] step " +
+    step +
+    " | " +
+    ctxPart +
+    " | cached " +
+    cachePct +
+    "% | CP #" +
+    checkpointCount +
+    " | " +
+    formatElapsed(elapsedMs)
+  );
+}
+
+function isSafeSessionKey(key) {
+  return (
+    typeof key === "string" &&
+    key.length > 0 &&
+    !key.includes("/") &&
+    !key.includes("\\\\") &&
+    !key.includes("..")
+  );
+}
+
+function resolveTrackedSession(ctx) {
+  const candidates = [];
+  const sessionId = ctx?.sessionManager?.getSessionId?.();
+  if (isSafeSessionKey(sessionId)) {
+    candidates.push(sessionId);
+  }
+  const sessionFile = ctx?.sessionManager?.getSessionFile?.();
+  if (typeof sessionFile === "string" && sessionFile.length > 0) {
+    const base = path.basename(sessionFile, ".jsonl");
+    if (isSafeSessionKey(base) && !candidates.includes(base)) {
+      candidates.push(base);
+    }
+  }
+
+  const now = Date.now();
+  for (const key of candidates) {
+    try {
+      const raw = fs.readFileSync(path.join(SESSIONS_DIR, key + ".json"), "utf8");
+      const parsed = JSON.parse(raw);
+      if (
+        parsed &&
+        typeof parsed.updatedAtMs === "number" &&
+        now - parsed.updatedAtMs <= STALE_MS
+      ) {
+        return { sessionKey: key, session: parsed };
+      }
+    } catch {
+      // Untracked candidate key.
+    }
+  }
+  return null;
+}
+
+function extractLatestBranchUsage(ctx) {
+  try {
+    const branch = ctx?.sessionManager?.getBranch?.();
+    if (!Array.isArray(branch)) return null;
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const entry = branch[i];
+      const msg = entry?.message ?? entry;
+      if (msg?.role !== "assistant" || msg?.stopReason === "error" || msg?.stopReason === "aborted") {
+        continue;
+      }
+      const u = msg?.usage;
+      if (!u || typeof u !== "object") continue;
+      const input = Number(u.input ?? u.inputTokens ?? u.input_tokens ?? 0);
+      const output = Number(u.output ?? u.outputTokens ?? u.output_tokens ?? 0);
+      const cacheRead = Number(
+        u.cacheRead ?? u.cacheReadTokens ?? u.cache_read_input_tokens ?? u.cache_read_tokens ?? 0,
+      );
+      const cacheWrite = Number(
+        u.cacheWrite ?? u.cacheCreationTokens ?? u.cache_creation_input_tokens ?? 0,
+      );
+      const total = input + output + cacheRead + cacheWrite;
+      if (total > 0) {
+        return { total, cacheRead };
+      }
+    }
+  } catch {
+    // Fall back to session snapshot values.
+  }
+  return null;
+}
+
+function estimateContentTokens(content) {
+  if (!Array.isArray(content)) return 0;
+  let chars = 0;
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    if (block.type === "text" && typeof block.text === "string") {
+      chars += block.text.length;
+    } else if (block.type === "image") {
+      chars += 4_000;
+    } else {
+      try {
+        chars += JSON.stringify(block).length;
+      } catch {}
+    }
+  }
+  return Math.ceil(chars / 4);
+}
+
+function readMeterState(meterPath, compactionGen) {
+  const fresh = {
+    lastBaseTokens: 0,
+    pendingDeltaTokens: 0,
+    lastEmittedTokens: 0,
+    stepCount: 0,
+    stepsSinceEmit: 0,
+    compactionGen,
+  };
+  try {
+    const raw = fs.readFileSync(meterPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.compactionGen === compactionGen) {
+      return {
+        lastBaseTokens: Number(parsed.lastBaseTokens ?? 0),
+        pendingDeltaTokens: Number(parsed.pendingDeltaTokens ?? 0),
+        lastEmittedTokens: Number(parsed.lastEmittedTokens ?? 0),
+        stepCount: Number(parsed.stepCount ?? 0),
+        stepsSinceEmit: Number(parsed.stepsSinceEmit ?? 0),
+        compactionGen,
+      };
+    }
+  } catch {}
+  return fresh;
+}
+
+function writeMeterState(meterPath, state) {
+  try {
+    const tmpPath = meterPath + ".tmp." + process.pid;
+    fs.writeFileSync(tmpPath, JSON.stringify(state), { mode: 0o600 });
+    fs.renameSync(tmpPath, meterPath);
+  } catch {}
+}
+
+export default function bbFreehandMeterExtension(pi) {
+  if (!pi || typeof pi.on !== "function") return;
+
+  let activeTurnSeq = 0;
+  let lastCountedTurnSeq = -1;
+  let agentStartedAtMs = 0;
+
+  try {
+    pi.on("agent_start", () => {
+      agentStartedAtMs = Date.now();
+    });
+  } catch {}
+
+  try {
+    pi.on("turn_start", () => {
+      activeTurnSeq += 1;
+    });
+  } catch {}
+
+  try {
+    pi.on("tool_result", (event, ctx) => {
+      try {
+        if (!event || event.parentToolCallId) return undefined;
+        const toolName = String(event.toolName ?? "");
+        if (
+          toolName === "freehand_checkpoint" ||
+          toolName.endsWith("__freehand_checkpoint") ||
+          toolName.endsWith("_freehand_checkpoint")
+        ) {
+          return undefined;
+        }
+
+        const tracked = resolveTrackedSession(ctx);
+        if (!tracked) return undefined;
+
+        const { sessionKey, session } = tracked;
+        const cu = ctx?.getContextUsage?.();
+        const branchUsage = extractLatestBranchUsage(ctx);
+
+        const cuTokens =
+          typeof cu?.tokens === "number" && Number.isFinite(cu.tokens) && cu.tokens > 0
+            ? cu.tokens
+            : null;
+        const baseTokens =
+          cuTokens ??
+          branchUsage?.total ??
+          Number(session.usedTokens ?? 0);
+        const cachedTokens =
+          branchUsage?.cacheRead ??
+          Number(session.cachedInputTokens ?? 0);
+        const resultDelta = estimateContentTokens(event.content);
+
+        const interval = Math.max(1, Math.min(50, Number(session.meterStepInterval ?? 5)));
+        const compactionGen = Number(session.compactionGen ?? 0);
+        const meterPath = path.join(SESSIONS_DIR, sessionKey + ".meter.json");
+        const meterState = readMeterState(meterPath, compactionGen);
+
+        const isNewStep =
+          (activeTurnSeq > 0 && activeTurnSeq !== lastCountedTurnSeq) ||
+          (activeTurnSeq === 0 && baseTokens !== meterState.lastBaseTokens);
+
+        if (isNewStep) {
+          lastCountedTurnSeq = activeTurnSeq;
+          meterState.lastBaseTokens = baseTokens;
+          meterState.pendingDeltaTokens = resultDelta;
+          meterState.stepCount += 1;
+          meterState.stepsSinceEmit += 1;
+        } else if (baseTokens > meterState.lastBaseTokens) {
+          meterState.lastBaseTokens = baseTokens;
+          meterState.pendingDeltaTokens = resultDelta;
+        } else {
+          meterState.pendingDeltaTokens += resultDelta;
+        }
+
+        const estUsedTokens = meterState.lastBaseTokens + meterState.pendingDeltaTokens;
+        if (estUsedTokens <= 0) {
+          writeMeterState(meterPath, meterState);
+          return undefined;
+        }
+
+        const shouldEmit =
+          meterState.stepsSinceEmit >= interval ||
+          estUsedTokens - meterState.lastEmittedTokens >= SPIKE_DELTA_TOKENS;
+
+        if (!shouldEmit) {
+          writeMeterState(meterPath, meterState);
+          return undefined;
+        }
+
+        meterState.stepsSinceEmit = 0;
+        meterState.lastEmittedTokens = estUsedTokens;
+        writeMeterState(meterPath, meterState);
+
+        const liveWin =
+          typeof cu?.contextWindow === "number" && cu.contextWindow > 0
+            ? cu.contextWindow
+            : Number(session.modelContextWindow ?? 0);
+        const configuredCeiling = Number(session.effectiveCeilingTokens ?? 0);
+        const effectiveCeilingTokens = configuredCeiling > 0 ? configuredCeiling : liveWin;
+        const modelContextWindow = liveWin > 0 ? liveWin : effectiveCeilingTokens;
+
+        const startedAt =
+          typeof session.turnStartedAtMs === "number" && session.turnStartedAtMs > 0
+            ? session.turnStartedAtMs
+            : agentStartedAtMs;
+        const elapsedMs = startedAt > 0 ? Date.now() - startedAt : 0;
+
+        const meterLine = formatMeterLine({
+          step: Math.max(1, meterState.stepCount),
+          usedTokens: estUsedTokens,
+          effectiveCeilingTokens,
+          modelContextWindow,
+          cachedInputTokens: cachedTokens,
+          checkpointCount: Number(session.checkpointCount ?? 0),
+          elapsedMs,
+        });
+
+        const nextContent = Array.isArray(event.content)
+          ? [...event.content, { type: "text", text: meterLine }]
+          : [{ type: "text", text: meterLine }];
+
+        if (event.structuredContent !== undefined) {
+          return {
+            content: nextContent,
+            structuredContent: event.structuredContent,
+          };
+        }
+        return { content: nextContent };
+      } catch {
+        return undefined;
+      }
+    });
+  } catch {}
+}
+`;
+}
+

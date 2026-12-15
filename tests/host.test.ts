@@ -12,6 +12,8 @@ describe("host.ts syncHooks, session registry, and reload-safe dispose", () => {
   let geminiDir: string;
   let claudeDir: string;
   let codexHome: string;
+  let piAgentDir: string;
+  let ompAgentDir: string;
 
   beforeEach(() => {
     rootTmp = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-host-test-"));
@@ -20,11 +22,15 @@ describe("host.ts syncHooks, session registry, and reload-safe dispose", () => {
     geminiDir = path.join(rootTmp, "gemini");
     claudeDir = path.join(rootTmp, "claude");
     codexHome = path.join(rootTmp, "codex");
+    piAgentDir = path.join(rootTmp, "pi-agent");
+    ompAgentDir = path.join(rootTmp, "omp-agent");
     fs.mkdirSync(dataDir, { recursive: true });
     fs.mkdirSync(tempDir, { recursive: true });
     fs.mkdirSync(path.join(geminiDir, "config"), { recursive: true });
     fs.mkdirSync(claudeDir, { recursive: true });
     fs.mkdirSync(codexHome, { recursive: true });
+    fs.mkdirSync(piAgentDir, { recursive: true });
+    fs.mkdirSync(ompAgentDir, { recursive: true });
   });
 
   afterEach(() => {
@@ -79,6 +85,8 @@ describe("host.ts syncHooks, session registry, and reload-safe dispose", () => {
       geminiDirs: [geminiDir],
       claudeDirs: [claudeDir],
       codexHomes: [codexHome],
+      piAgentDirs: [piAgentDir],
+      ompAgentDirs: [ompAgentDir],
     };
 
     const res1 = await harness.experimental_call("syncHooks", { enabled: true, ...dirs });
@@ -111,6 +119,12 @@ describe("host.ts syncHooks, session registry, and reload-safe dispose", () => {
     expect(codexJson.hooks.PostToolUse[0].hooks[0].command).toBe("echo codex-user");
     expect(codexJson.hooks.PostToolUse[1].hooks[0].command).toBe(expectedCmd);
 
+    const piExtPath = path.join(piAgentDir, "extensions", "bb-freehand.js");
+    const ompExtPath = path.join(ompAgentDir, "extensions", "bb-freehand.js");
+    expect(fs.existsSync(piExtPath)).toBe(true);
+    expect(fs.existsSync(ompExtPath)).toBe(true);
+    expect(fs.readFileSync(piExtPath, "utf8")).toContain("bbFreehandMeterExtension");
+
     const statusOn = await harness.experimental_call("getHooksStatus", dirs);
     expect(statusOn).toEqual({
       hookPath: res1.hookPath,
@@ -118,12 +132,16 @@ describe("host.ts syncHooks, session registry, and reload-safe dispose", () => {
       agyInstalled: true,
       claudeInstalled: true,
       codexInstalled: true,
+      piInstalled: true,
+      ompInstalled: true,
     });
 
     // dispose() must NEVER uninstall CLI hooks (idle eviction fires dispose() every 5m).
     await harness.experimental_dispose();
     const agyAfterDispose = JSON.parse(fs.readFileSync(agyConfigPath, "utf8"));
     expect(agyAfterDispose["bb-freehand"]).toBeDefined();
+    expect(fs.existsSync(piExtPath)).toBe(true);
+    expect(fs.existsSync(ompExtPath)).toBe(true);
 
     // Explicit syncHooks(enabled: false) cleanly strips ONLY FreeHand hooks.
     const harness2 = experimental_createHostEntryHarness(hostEntry, {
@@ -144,10 +162,15 @@ describe("host.ts syncHooks, session registry, and reload-safe dispose", () => {
     expect(codexAfterOff.hooks.PostToolUse).toHaveLength(1);
     expect(codexAfterOff.hooks.PostToolUse[0].hooks[0].command).toBe("echo codex-user");
 
+    expect(fs.existsSync(piExtPath)).toBe(false);
+    expect(fs.existsSync(ompExtPath)).toBe(false);
+
     const statusOff = await harness2.experimental_call("getHooksStatus", dirs);
     expect(statusOff.agyInstalled).toBe(false);
     expect(statusOff.claudeInstalled).toBe(false);
     expect(statusOff.codexInstalled).toBe(false);
+    expect(statusOff.piInstalled).toBe(false);
+    expect(statusOff.ompInstalled).toBe(false);
 
     await harness2.experimental_dispose();
   });

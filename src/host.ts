@@ -3,9 +3,13 @@ import os from "node:os";
 import path from "node:path";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk";
 import { hostContract } from "./contract.js";
-import { METER_HOOK_SOURCE } from "./meter-hook-source.js";
+import {
+  METER_HOOK_SOURCE,
+  buildPiOmpExtensionSource,
+} from "./meter-hook-source.js";
 
 const HOOK_FILENAME = "meter-hook.mjs";
+const PI_OMP_EXTENSION_FILENAME = "bb-freehand.js";
 const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
 const AGY_HOOK_KEY = "bb-freehand";
 
@@ -226,6 +230,62 @@ function isPostToolUseHookInstalled(configPath: string): boolean {
   }
 }
 
+function expandOmpAgentDirs(dirs: readonly string[]): string[] {
+  const out = uniqueExpandedDirs(dirs);
+  const seen = new Set(out);
+  const profilesRoot = path.join(os.homedir(), ".omp", "profiles");
+  try {
+    if (fs.existsSync(profilesRoot)) {
+      for (const entry of fs.readdirSync(profilesRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !/^[A-Za-z0-9_-]+$/.test(entry.name)) continue;
+        const candidate = path.join(profilesRoot, entry.name, "agent");
+        if (!seen.has(candidate)) {
+          seen.add(candidate);
+          out.push(candidate);
+        }
+      }
+    }
+  } catch {
+    // Ignore unreadable profile directories.
+  }
+  return out;
+}
+
+function patchPiOmpExtensionFile(
+  agentDir: string,
+  enabled: boolean,
+  extensionSource: string,
+): string | null {
+  const extPath = path.join(agentDir, "extensions", PI_OMP_EXTENSION_FILENAME);
+  if (enabled) {
+    writeFileAtomic(extPath, extensionSource, 0o644);
+    return extPath;
+  }
+  if (!fs.existsSync(extPath)) {
+    return null;
+  }
+  try {
+    fs.unlinkSync(extPath);
+    return extPath;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+function isPiOmpExtensionInstalled(agentDir: string): boolean {
+  try {
+    const extPath = path.join(agentDir, "extensions", PI_OMP_EXTENSION_FILENAME);
+    if (!fs.existsSync(extPath)) return false;
+    const raw = fs.readFileSync(extPath, "utf8");
+    return raw.includes("bbFreehandMeterExtension");
+  } catch {
+    return false;
+  }
+}
+
 function sweepStaleSessionFiles(sessionsDir: string): number {
   if (!fs.existsSync(sessionsDir)) return 0;
   const cutoff = Date.now() - SESSION_TTL_MS;
@@ -249,7 +309,10 @@ function sweepStaleSessionFiles(sessionsDir: string): number {
 export default experimental_defineHostEntry({
   contract: hostContract,
   handlers: {
-    async syncHooks({ enabled, geminiDirs, claudeDirs, codexHomes }, context) {
+    async syncHooks(
+      { enabled, geminiDirs, claudeDirs, codexHomes, piAgentDirs, ompAgentDirs },
+      context,
+    ) {
       const dataDir = context.experimental_paths.dataDir;
       const hookPath = path.join(dataDir, HOOK_FILENAME);
       const sessionsDir = path.join(dataDir, "sessions");
@@ -260,6 +323,7 @@ export default experimental_defineHostEntry({
       }
 
       const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(hookPath)}`;
+      const piOmpSource = buildPiOmpExtensionSource(sessionsDir);
 
       const agyPaths: string[] = [];
       for (const dir of uniqueExpandedDirs(geminiDirs)) {
@@ -285,6 +349,22 @@ export default experimental_defineHostEntry({
         }
       }
 
+      const piPaths: string[] = [];
+      for (const dir of uniqueExpandedDirs(piAgentDirs)) {
+        const extPath = patchPiOmpExtensionFile(dir, enabled, piOmpSource);
+        if (extPath) {
+          piPaths.push(extPath);
+        }
+      }
+
+      const ompPaths: string[] = [];
+      for (const dir of expandOmpAgentDirs(ompAgentDirs)) {
+        const extPath = patchPiOmpExtensionFile(dir, enabled, piOmpSource);
+        if (extPath) {
+          ompPaths.push(extPath);
+        }
+      }
+
       const sweptSessionFiles = sweepStaleSessionFiles(sessionsDir);
 
       return {
@@ -292,6 +372,8 @@ export default experimental_defineHostEntry({
         agyPaths,
         claudePaths,
         codexPaths,
+        piPaths,
+        ompPaths,
         sweptSessionFiles,
       };
     },
@@ -323,7 +405,10 @@ export default experimental_defineHostEntry({
       return { removed };
     },
 
-    async getHooksStatus({ geminiDirs, claudeDirs, codexHomes }, context) {
+    async getHooksStatus(
+      { geminiDirs, claudeDirs, codexHomes, piAgentDirs, ompAgentDirs },
+      context,
+    ) {
       const hookPath = path.join(context.experimental_paths.dataDir, HOOK_FILENAME);
       const hookFileExists = fs.existsSync(hookPath);
 
@@ -336,6 +421,12 @@ export default experimental_defineHostEntry({
       const codexInstalled = uniqueExpandedDirs(codexHomes).some((dir) =>
         isPostToolUseHookInstalled(path.join(dir, "hooks.json")),
       );
+      const piInstalled = uniqueExpandedDirs(piAgentDirs).some((dir) =>
+        isPiOmpExtensionInstalled(dir),
+      );
+      const ompInstalled = expandOmpAgentDirs(ompAgentDirs).some((dir) =>
+        isPiOmpExtensionInstalled(dir),
+      );
 
       return {
         hookPath,
@@ -343,6 +434,8 @@ export default experimental_defineHostEntry({
         agyInstalled,
         claudeInstalled,
         codexInstalled,
+        piInstalled,
+        ompInstalled,
       };
     },
   },

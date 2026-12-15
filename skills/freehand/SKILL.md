@@ -24,7 +24,7 @@ FreeHand gives threads factual mid-turn context proprioception (`[meter]`), mode
 - `bb freehand checkpoint [thread] [--recover]` — Send a one-turn warm checkpoint prompt to an `idle` thread, or run immediate mechanical overflow recovery with `--recover`.
 - `bb freehand brief [thread] [--reset]` — Print the active `pinned` + `brief` + mechanical footer, or drop active working memory with `--reset` (preserving the recall archive).
 - `bb freehand recall <query> [--thread <id>] [--offset <n>]` — Query the thread's recall archive from the terminal.
-- `bb freehand hooks [sync|uninstall]` — Explicitly reconcile or remove `agy`, `claude-code`, and `codex` mid-turn meter hooks across connected hosts.
+- `bb freehand hooks [sync|uninstall]` — Explicitly reconcile or remove `agy`, `claude-code`, `codex`, `pi`, and `omp` mid-turn meter hooks across connected hosts.
 
 ## Operating Notes
 

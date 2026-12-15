@@ -84,6 +84,8 @@ async function setupServer(options?: {
           agyPaths: [],
           claudePaths: [],
           codexPaths: [],
+          piPaths: [],
+          ompPaths: [],
           sweptSessionFiles: 0,
         };
       }
@@ -100,6 +102,8 @@ async function setupServer(options?: {
           agyInstalled: true,
           claudeInstalled: true,
           codexInstalled: true,
+          piInstalled: true,
+          ompInstalled: true,
         };
       }
       throw new Error(`Unexpected host method: ${method}`);

@@ -3,7 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { METER_HOOK_SOURCE } from "../src/meter-hook-source.js";
+import {
+  METER_HOOK_SOURCE,
+  buildPiOmpExtensionSource,
+} from "../src/meter-hook-source.js";
 
 function runHook(hookPath: string, payload: unknown): Record<string, unknown> {
   const proc = spawnSync(process.execPath, [hookPath], {
@@ -325,5 +328,210 @@ describe("meter-hook.mjs subprocess execution", () => {
         tool_response: "tiny",
       }),
     ).toEqual({});
+  });
+});
+
+describe("Pi and OMP bb-freehand.js passive meter extension", () => {
+  let tmpDir: string;
+  let sessionsDir: string;
+  let extPath: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-pi-omp-test-"));
+    sessionsDir = path.join(tmpDir, "sessions");
+    fs.mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
+    extPath = path.join(tmpDir, "bb-freehand.js");
+    fs.writeFileSync(extPath, buildPiOmpExtensionSource(sessionsDir), { mode: 0o644 });
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function writeSession(sessionKey: string, overrides: Record<string, unknown> = {}) {
+    const base = {
+      threadId: "thr_pi_1",
+      providerId: "pi",
+      model: "claude-sonnet-4-5",
+      modelContextWindow: 200_000,
+      effectiveCeilingTokens: 200_000,
+      usedTokens: 40_000,
+      cachedInputTokens: 32_000,
+      checkpointCount: 2,
+      compactionGen: 0,
+      turnStartedAtMs: Date.now() - 45_000,
+      updatedAtMs: Date.now(),
+      meterStepInterval: 2,
+      ...overrides,
+    };
+    fs.writeFileSync(path.join(sessionsDir, `${sessionKey}.json`), JSON.stringify(base));
+  }
+
+  it("matches Pi sessions by sessionFile basename and OMP sessions by sessionId while skipping untracked/nested/checkpoint calls", () => {
+    writeSession("thr_pi_1", { meterStepInterval: 2 });
+    writeSession("01a278e1-omp-acp-session", {
+      providerId: "acp-omp",
+      checkpointCount: 0,
+      meterStepInterval: 5,
+    });
+
+    const driverPath = path.join(tmpDir, "run-ext-driver.mjs");
+    fs.writeFileSync(
+      driverPath,
+      `import ext from "./bb-freehand.js";
+
+function createHarness() {
+  const handlers = new Map();
+  ext({
+    on(ev, fn) {
+      const list = handlers.get(ev) ?? [];
+      list.push(fn);
+      handlers.set(ev, list);
+    },
+  });
+  return {
+    emit(ev, event = {}, ctx = {}) {
+      let last;
+      for (const fn of handlers.get(ev) ?? []) {
+        last = fn(event, ctx);
+      }
+      return last;
+    },
+  };
+}
+
+const h = createHarness();
+
+// 1. Untracked standalone CLI session -> undefined
+h.emit("turn_start");
+const untracked = h.emit(
+  "tool_result",
+  { toolName: "bash", content: [{ type: "text", text: "ok" }] },
+  {
+    sessionManager: {
+      getSessionId: () => "standalone_uuid",
+      getSessionFile: () => "/tmp/sessions/standalone_uuid.jsonl",
+    },
+    getContextUsage: () => ({ tokens: 50_000, contextWindow: 200_000 }),
+  },
+);
+
+const piCtx = {
+  sessionManager: {
+    getSessionId: () => "01a278e1-internal-pi-uuid",
+    getSessionFile: () => "/tmp/pi-bridge-sessions/thr_pi_1.jsonl",
+    getBranch: () => [
+      {
+        message: {
+          role: "assistant",
+          usage: { input: 5_000, cacheRead: 40_000, cacheWrite: 1_000, output: 1_000 },
+        },
+      },
+    ],
+  },
+  getContextUsage: () => ({ tokens: 47_000, contextWindow: 200_000 }),
+};
+
+const nested = h.emit(
+  "tool_result",
+  { toolName: "read", parentToolCallId: "call_parent", content: [{ type: "text", text: "nested" }] },
+  piCtx,
+);
+const checkpointCall = h.emit(
+  "tool_result",
+  { toolName: "mcp__bb-bridge__freehand_checkpoint", content: [{ type: "text", text: "staged" }] },
+  piCtx,
+);
+
+h.emit("turn_start");
+const res1 = h.emit(
+  "tool_result",
+  {
+    toolName: "mcp__bb-bridge__notes_read",
+    content: [{ type: "text", text: "note body" }],
+    structuredContent: { id: "note_1" },
+  },
+  piCtx,
+);
+const parallelSibling = h.emit(
+  "tool_result",
+  { toolName: "read", content: [{ type: "text", text: "sibling parallel read" }] },
+  piCtx,
+);
+
+h.emit("turn_start");
+const res2 = h.emit(
+  "tool_result",
+  { toolName: "bash", content: [{ type: "text", text: "ls" }] },
+  { ...piCtx, getContextUsage: () => ({ tokens: 49_000, contextWindow: 200_000 }) },
+);
+
+h.emit("turn_start");
+const res3 = h.emit(
+  "tool_result",
+  { toolName: "bash", content: [{ type: "text", text: "pwd" }] },
+  { ...piCtx, getContextUsage: () => ({ tokens: 51_000, contextWindow: 200_000 }) },
+);
+
+const hOmp = createHarness();
+hOmp.emit("turn_start");
+const ompRes = hOmp.emit(
+  "tool_result",
+  { toolName: "grep", content: [{ type: "text", text: "match" }] },
+  {
+    sessionManager: {
+      getSessionId: () => "01a278e1-omp-acp-session",
+      getSessionFile: () =>
+        "/home/user/.omp/agent/sessions/proj/2026-12-15T08-45-48-372Z_01a278e1-omp-acp-session.jsonl",
+    },
+    getContextUsage: () => ({ tokens: 25_000, contextWindow: 200_000 }),
+  },
+);
+
+process.stdout.write(
+  JSON.stringify({
+    untracked: untracked ?? null,
+    nested: nested ?? null,
+    checkpointCall: checkpointCall ?? null,
+    res1,
+    parallelSibling: parallelSibling ?? null,
+    res2: res2 ?? null,
+    res3,
+    ompRes,
+  }),
+);
+`,
+    );
+
+    const proc = spawnSync(process.execPath, [driverPath], {
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    expect(proc.status).toBe(0);
+    expect(proc.stderr).toBe("");
+
+    const out = JSON.parse(proc.stdout) as {
+      untracked: null;
+      nested: null;
+      checkpointCall: null;
+      res1: { content: Array<{ type: string; text: string }>; structuredContent?: unknown };
+      parallelSibling: null;
+      res2: null;
+      res3: { content: Array<{ type: string; text: string }> };
+      ompRes: { content: Array<{ type: string; text: string }> };
+    };
+
+    expect(out.untracked).toBeNull();
+    expect(out.nested).toBeNull();
+    expect(out.checkpointCall).toBeNull();
+    expect(out.res1.structuredContent).toEqual({ id: "note_1" });
+    expect(out.res1.content).toHaveLength(2);
+    expect(out.res1.content[1]?.text).toContain(
+      "[meter] step 1 | ctx 47k / 200k (24%) | cached 85% | CP #2",
+    );
+    expect(out.parallelSibling).toBeNull();
+    expect(out.res2).toBeNull();
+    expect(out.res3.content[1]?.text).toContain("[meter] step 3 | ctx 51k / 200k (26%)");
+    expect(out.ompRes.content[1]?.text).toContain("[meter] step 1 | ctx 25k / 200k (13%)");
   });
 });
