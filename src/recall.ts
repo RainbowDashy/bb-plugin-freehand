@@ -210,6 +210,7 @@ export function extractUnifiedDiffPaths(
 function summarizeInputBlocks(
   blocks: ReadonlyArray<{
     type: string;
+    visibility?: string;
     text?: string;
     path?: string;
     url?: string;
@@ -218,6 +219,7 @@ function summarizeInputBlocks(
 ): string {
   const parts: string[] = [];
   for (const block of blocks) {
+    if (block.visibility === "agent-only") continue;
     if (block.type === "text" && typeof block.text === "string") {
       parts.push(block.text);
     } else if (block.type === "localFile") {

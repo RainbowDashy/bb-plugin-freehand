@@ -34,6 +34,10 @@ import {
 
 type ThreadSendArgs = Parameters<BbPluginApi["sdk"]["threads"]["send"]>[0];
 type ThreadDto = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
+type QueuedMessageList = Awaited<
+  ReturnType<BbPluginApi["sdk"]["threads"]["queuedMessages"]["list"]>
+>;
+type QueuedMessageEntry = QueuedMessageList[number];
 
 const SMALL_MODEL_RE = /(?:^|[^a-z0-9])(haiku|flash|luna|mini)(?:$|[^a-z0-9]|_)/i;
 const MIN_AUTO_CONTINUE_TOKENS = 20_000;
@@ -980,6 +984,83 @@ export default async function plugin(bb: BbPluginApi) {
     return parts.join("\n\n");
   }
 
+  function isWarmCheckpointBlocks(
+    blocks: ReadonlyArray<{ type: string; visibility?: string; text?: string }>,
+  ): boolean {
+    return blocks.some(
+      (part) =>
+        part.type === "text" &&
+        part.visibility === "agent-only" &&
+        part.text === WARM_CHECKPOINT_PROMPT,
+    );
+  }
+
+  function isQueuedWarmCheckpoint(entry: QueuedMessageEntry): boolean {
+    return (
+      entry.originPluginId === bb.pluginId &&
+      isWarmCheckpointBlocks(entry.content)
+    );
+  }
+
+  async function cancelQueuedWarmCheckpoints(
+    threadId: string,
+    listed?: QueuedMessageList,
+  ): Promise<QueuedMessageEntry[]> {
+    const entries =
+      listed ?? (await bb.sdk.threads.queuedMessages.list({ threadId }));
+    const remaining: QueuedMessageEntry[] = [];
+    for (const entry of entries) {
+      if (!isQueuedWarmCheckpoint(entry)) {
+        remaining.push(entry);
+        continue;
+      }
+      if (entry.state === "claimed") {
+        continue;
+      }
+      try {
+        await bb.sdk.threads.queuedMessages.delete({
+          threadId,
+          queuedMessageId: entry.id,
+        });
+      } catch (err) {
+        if (
+          err instanceof experimental_BbHttpError &&
+          (err.status === 404 || err.status === 409)
+        ) {
+          bb.log.debug(
+            `Queued warm checkpoint ${entry.id} on ${threadId} already dispatched or removed.`,
+          );
+        } else {
+          bb.log.warn(
+            `Failed to cancel queued warm checkpoint ${entry.id} on ${threadId}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    }
+    return remaining;
+  }
+
+  async function getThreadMetadataEnabled(
+    threadId: string,
+  ): Promise<boolean | undefined> {
+    try {
+      const meta = await bb.sdk.threads.getPluginMetadata({ threadId });
+      if (
+        meta.metadata &&
+        typeof meta.metadata === "object" &&
+        !Array.isArray(meta.metadata) &&
+        typeof meta.metadata.enabled === "boolean"
+      ) {
+        return meta.metadata.enabled;
+      }
+    } catch (err) {
+      bb.log.debug(
+        `Plugin metadata lookup failed for ${threadId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return undefined;
+  }
+
   async function performMechanicalOverflowRecovery(
     threadId: string,
     failedRequestId: string | null,
@@ -998,6 +1079,8 @@ export default async function plugin(bb: BbPluginApi) {
       checkpointCount: nextCpNumber,
       willAutoContinue: true,
     });
+
+    const remainingQueued = await cancelQueuedWarmCheckpoints(threadId);
 
     await bb.sdk.threads.clearContext({ threadId });
     const clearSeq = await findLatestClearSeq(threadId, stagedAtSeq);
@@ -1057,8 +1140,7 @@ export default async function plugin(bb: BbPluginApi) {
     const refreshedState = getThreadState(db, threadId)!;
     await syncHostSession(refreshedState);
 
-    const queued = await bb.sdk.threads.queuedMessages.list({ threadId });
-    if (queued.length > 0) {
+    if (remainingQueued.length > 0) {
       await bb.experimental_hooks.recheck("message.dispatch");
       bb.rpc.experimental_invalidate([`freehand:thread:${threadId}`]);
       return { cpNumber: nextCpNumber, replayed: false };
@@ -1106,24 +1188,9 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function buildThreadInspectorState(threadId: string): Promise<ThreadInspectorState> {
     let state = getThreadState(db, threadId);
-    let threadMetaEnabled: boolean | undefined;
+    const threadMetaEnabled = await getThreadMetadataEnabled(threadId);
     let threadStatus: ThreadDto["status"] | null = null;
-
-    try {
-      const meta = await bb.sdk.threads.getPluginMetadata({ threadId });
-      if (
-        meta.metadata &&
-        typeof meta.metadata === "object" &&
-        !Array.isArray(meta.metadata) &&
-        typeof meta.metadata.enabled === "boolean"
-      ) {
-        threadMetaEnabled = meta.metadata.enabled;
-      }
-    } catch (err) {
-      bb.log.debug(
-        `Plugin metadata lookup failed for ${threadId}: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
+    let queuedWarmCheckpoint = false;
 
     try {
       const thread = await bb.sdk.threads.get({ threadId });
@@ -1141,6 +1208,17 @@ export default async function plugin(bb: BbPluginApi) {
     } catch (err) {
       bb.log.debug(
         `Thread lookup failed for ${threadId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    try {
+      const queued = await bb.sdk.threads.queuedMessages.list({ threadId });
+      queuedWarmCheckpoint = queued.some(
+        (entry) => isQueuedWarmCheckpoint(entry) && entry.state !== "claimed",
+      );
+    } catch (err) {
+      bb.log.debug(
+        `Queued message lookup failed for ${threadId}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
 
@@ -1169,6 +1247,7 @@ export default async function plugin(bb: BbPluginApi) {
       mechanicalFooter: state?.mechanical_footer ?? null,
       checkpointCount: state?.checkpoint_count ?? 0,
       pendingCheckpoint: Boolean(state?.pending_checkpoint),
+      queuedWarmCheckpoint,
       lastUsedTokens: state?.last_used_tokens ?? 0,
       lastCachedTokens: state?.last_cached_tokens ?? 0,
       contextWindowTokens: state?.context_window_tokens ?? null,
@@ -1183,7 +1262,11 @@ export default async function plugin(bb: BbPluginApi) {
   async function triggerWarmOrRecoverCheckpoint(
     threadId: string,
     recover: boolean,
-  ): Promise<{ mode: "warm_prompt" | "overflow_recovery"; message: string }> {
+  ): Promise<{
+    mode: "warm_prompt" | "overflow_recovery";
+    delivery: "sent" | "queued" | "recovered";
+    message: string;
+  }> {
     if (isBlackholeRunning) {
       throw new experimental_PluginRpcRefusal({
         code: "conflict",
@@ -1197,37 +1280,115 @@ export default async function plugin(bb: BbPluginApi) {
       );
       return {
         mode: "overflow_recovery",
+        delivery: "recovered",
         message: `Mechanical recovery checkpoint #${res.cpNumber} applied and session context cleared.`,
       };
     }
 
-    const thread = await bb.sdk.threads.get({ threadId });
-    if (thread.status !== "idle") {
-      throw new experimental_PluginRpcRefusal({
-        code: "conflict",
-        message: `Thread is currently ${thread.status}; warm checkpoints can only start while idle (or pass --recover for immediate mechanical recovery).`,
+    return withThreadLock(threadId, async () => {
+      const thread = await bb.sdk.threads.get({ threadId });
+      const existingState = getThreadState(db, threadId);
+      const threadMetaEnabled = await getThreadMetadataEnabled(threadId);
+      const effectiveEnabled =
+        threadMetaEnabled ??
+        (existingState ? existingState.enabled === 1 : currentSettings.enabledByDefault);
+
+      if (!effectiveEnabled) {
+        throw new experimental_PluginRpcRefusal({
+          code: "conflict",
+          message: "FreeHand is disabled for this thread.",
+        });
+      }
+
+      if (thread.status === "pending") {
+        throw new experimental_PluginRpcRefusal({
+          code: "conflict",
+          message: "Thread has not started yet; nothing to checkpoint.",
+        });
+      }
+      if (thread.status === "stopping") {
+        throw new experimental_PluginRpcRefusal({
+          code: "conflict",
+          message: "Thread is currently stopping; wait for it to settle before checkpointing.",
+        });
+      }
+      if (thread.status === "error") {
+        throw new experimental_PluginRpcRefusal({
+          code: "conflict",
+          message:
+            "Thread is in error state; retry/resolve the failed turn or pass --recover for mechanical overflow recovery.",
+        });
+      }
+      if (
+        thread.status !== "idle" &&
+        thread.status !== "active" &&
+        thread.status !== "starting"
+      ) {
+        throw new experimental_PluginRpcRefusal({
+          code: "conflict",
+          message: `Thread is currently ${thread.status}; cannot trigger warm checkpoint.`,
+        });
+      }
+
+      const state = ensureThreadStateRow({
+        threadId: thread.id,
+        projectId: thread.projectId,
+        providerId: thread.providerId,
+        enabled: threadMetaEnabled,
       });
-    }
 
-    ensureThreadStateRow({
-      threadId: thread.id,
-      projectId: thread.projectId,
-      providerId: thread.providerId,
+      if (state.pending_checkpoint === 1) {
+        throw new experimental_PluginRpcRefusal({
+          code: "conflict",
+          message: "A checkpoint is already staged for the end of this turn.",
+        });
+      }
+
+      const queued = await bb.sdk.threads.queuedMessages.list({ threadId });
+      if (queued.some(isQueuedWarmCheckpoint)) {
+        return {
+          mode: "warm_prompt" as const,
+          delivery: "queued" as const,
+          message: "FreeHand checkpoint is already queued for when the current turn finishes.",
+        };
+      }
+
+      const sendRes = await bb.sdk.threads.send({
+        threadId,
+        mode: "queue-if-active",
+        originPluginId: bb.pluginId,
+        input: [
+          {
+            type: "text",
+            text: WARM_CHECKPOINT_PROMPT,
+            mentions: [],
+            visibility: "agent-only",
+          },
+        ],
+      });
+
+      if (sendRes.delivery === "sent") {
+        db.prepare(
+          `UPDATE thread_state SET warm_checkpoint_requested = 1, updated_at_ms = ? WHERE thread_id = ?`,
+        ).run(Date.now(), threadId);
+      }
+
+      bb.rpc.experimental_invalidate([`freehand:thread:${threadId}`]);
+
+      if (sendRes.delivery === "queued") {
+        return {
+          mode: "warm_prompt" as const,
+          delivery: "queued" as const,
+          message: "Queued FreeHand checkpoint for when the current turn finishes.",
+        };
+      }
+
+      return {
+        mode: "warm_prompt" as const,
+        delivery: "sent" as const,
+        message: "Started FreeHand checkpoint.",
+      };
     });
-    db.prepare(
-      `UPDATE thread_state SET warm_checkpoint_requested = 1, updated_at_ms = ? WHERE thread_id = ?`,
-    ).run(Date.now(), threadId);
-
-    await bb.sdk.threads.send({
-      threadId,
-      mode: "start",
-      input: [{ type: "text", text: WARM_CHECKPOINT_PROMPT, mentions: [] }],
-    });
-
-    return {
-      mode: "warm_prompt",
-      message: "Sent warm checkpoint turn to agent.",
-    };
   }
 
   function forgetWorkingMemorySync(threadId: string): void {
@@ -1247,6 +1408,11 @@ export default async function plugin(bb: BbPluginApi) {
            updated_at_ms = ?
        WHERE thread_id = ?`,
     ).run(Date.now(), threadId);
+  }
+
+  async function forgetWorkingMemory(threadId: string): Promise<void> {
+    forgetWorkingMemorySync(threadId);
+    await cancelQueuedWarmCheckpoints(threadId);
     bb.rpc.experimental_invalidate([`freehand:thread:${threadId}`]);
   }
 
@@ -1497,6 +1663,11 @@ export default async function plugin(bb: BbPluginApi) {
       };
     }
 
+    const isWarmCheckpointDispatch =
+      (ctx.originPluginId === bb.pluginId &&
+        isWarmCheckpointBlocks(ctx.input.blocks)) ||
+      ctx.queuedMessages.some(isQueuedWarmCheckpoint);
+
     if (ctx.initiator === "user" && state) {
       db.prepare(
         `UPDATE thread_state
@@ -1506,6 +1677,22 @@ export default async function plugin(bb: BbPluginApi) {
              updated_at_ms = ?
          WHERE thread_id = ?`,
       ).run(Date.now(), ctx.thread.id);
+    }
+
+    if (isWarmCheckpointDispatch) {
+      ensureThreadStateRow({
+        threadId: ctx.thread.id,
+        projectId: ctx.project.id,
+        hostId: ctx.host?.id ?? null,
+        providerId: ctx.thread.providerId,
+      });
+      db.prepare(
+        `UPDATE thread_state
+         SET warm_checkpoint_requested = 1,
+             updated_at_ms = ?
+         WHERE thread_id = ?`,
+      ).run(Date.now(), ctx.thread.id);
+      bb.rpc.experimental_invalidate([`freehand:thread:${ctx.thread.id}`]);
     }
 
     return { action: "proceed" };
@@ -1585,11 +1772,12 @@ export default async function plugin(bb: BbPluginApi) {
         )
         .get(thread.id) as { seq: number } | undefined;
 
+      const remainingQueued = await cancelQueuedWarmCheckpoints(thread.id);
+
       await bb.sdk.threads.clearContext({ threadId: thread.id });
       const clearSeq = await findLatestClearSeq(thread.id, idleSeq);
 
-      const queued = await bb.sdk.threads.queuedMessages.list({ threadId: thread.id });
-      const hasQueued = queued.length > 0;
+      const hasQueued = remainingQueued.length > 0;
       const nextStepToSend =
         !hasQueued && state.staged_next_step && state.staged_next_step.trim().length > 0
           ? state.staged_next_step.trim()
@@ -1807,9 +1995,7 @@ export default async function plugin(bb: BbPluginApi) {
       return { ok: true as const, ...res };
     },
     async forgetWorkingMemory({ threadId }) {
-      await withThreadLock(threadId, async () => {
-        forgetWorkingMemorySync(threadId);
-      });
+      await withThreadLock(threadId, () => forgetWorkingMemory(threadId));
       return { ok: true as const };
     },
     async setThreadEnabled({ threadId, enabled }) {
@@ -1823,6 +2009,9 @@ export default async function plugin(bb: BbPluginApi) {
           db.prepare(
             `UPDATE thread_state SET enabled = ?, updated_at_ms = ? WHERE thread_id = ?`,
           ).run(enabled ? 1 : 0, Date.now(), threadId);
+        }
+        if (!enabled) {
+          await cancelQueuedWarmCheckpoints(threadId);
         }
         bb.rpc.experimental_invalidate([`freehand:thread:${threadId}`]);
       });
@@ -1951,7 +2140,7 @@ export default async function plugin(bb: BbPluginApi) {
                 } | cached ${cachePct}%`,
               );
               lines.push(
-                `Working memory: CP #${threadState.checkpointCount} (${threadState.activeMemory ? "active" : "none"}${threadState.pendingCheckpoint ? ", checkpoint staged" : ""})`,
+                `Working memory: CP #${threadState.checkpointCount} (${threadState.activeMemory ? "active" : "none"}${threadState.pendingCheckpoint ? ", checkpoint staged" : threadState.queuedWarmCheckpoint ? ", checkpoint queued" : ""})`,
               );
             } else {
               lines.push("Thread: none (pass a thread ID or run inside a thread)");
@@ -1971,7 +2160,7 @@ export default async function plugin(bb: BbPluginApi) {
 
         checkpoint: cliCommand({
           summary:
-            "Trigger a warm-agent checkpoint on an idle thread, or immediate mechanical recovery with --recover.",
+            "Trigger or queue an agent-only warm checkpoint, or run immediate mechanical recovery with --recover.",
           positionals: [
             {
               name: "thread",
@@ -2025,9 +2214,7 @@ export default async function plugin(bb: BbPluginApi) {
               });
             }
             if (input.options.reset) {
-              await withThreadLock(threadId, async () => {
-                forgetWorkingMemorySync(threadId);
-              });
+              await withThreadLock(threadId, () => forgetWorkingMemory(threadId));
               return {
                 exitCode: 0,
                 stdout: `Cleared active working memory for ${threadId} (archive preserved).`,

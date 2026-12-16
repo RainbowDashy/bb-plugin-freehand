@@ -51,9 +51,12 @@ function formatStatusDetails(state: ThreadInspectorState): string {
     parts.push(
       `${computeCachePercent(state.lastCachedTokens, state.lastUsedTokens)}% cached`,
     );
-  } else if (state.pendingCheckpoint) {
+  }
+  if (state.pendingCheckpoint) {
     parts.push("Checkpoint staged");
-  } else if (state.checkpointCount === 0) {
+  } else if (state.queuedWarmCheckpoint) {
+    parts.push("Checkpoint queued");
+  } else if (state.lastUsedTokens === 0 && state.checkpointCount === 0) {
     parts.push("Ready");
   }
   return parts.join(" · ");
@@ -157,15 +160,40 @@ function WorkingMemoryInspectorBody({
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [isConfirmingForget]);
 
+  const isBusyTurn = threadStatus === "active" || threadStatus === "starting";
   const canWarmCheckpoint =
-    !state.isBlackholeRunning && state.enabled && threadStatus === "idle";
+    !state.isBlackholeRunning &&
+    state.enabled &&
+    !state.pendingCheckpoint &&
+    !state.queuedWarmCheckpoint &&
+    (threadStatus === "idle" || isBusyTurn);
   const canRecover = !state.isBlackholeRunning && state.canRecoverOverflow;
-  const showIdleHint =
+  const checkpointDisabledHint =
     !canRecover &&
     !canWarmCheckpoint &&
     !state.isBlackholeRunning &&
     state.enabled &&
-    threadStatus !== "idle";
+    !state.pendingCheckpoint &&
+    !state.queuedWarmCheckpoint
+      ? threadStatus === "pending"
+        ? "Start thread first"
+        : threadStatus === "stopping"
+          ? "Waiting for thread to stop"
+          : threadStatus === "error"
+            ? "Resolve failed turn first"
+            : null
+      : null;
+  const warmCheckpointLabel = triggerCheckpoint.isPending
+    ? isBusyTurn
+      ? "Queueing…"
+      : "Starting…"
+    : state.pendingCheckpoint
+      ? "Checkpoint staged"
+      : state.queuedWarmCheckpoint
+        ? "Checkpoint queued"
+        : isBusyTurn
+          ? "Queue checkpoint"
+          : "Checkpoint now";
 
   async function handleForget() {
     try {
@@ -231,12 +259,12 @@ function WorkingMemoryInspectorBody({
               disabled={!canWarmCheckpoint || triggerCheckpoint.isPending}
               onClick={() => void triggerCheckpoint.trigger(false)}
             >
-              {triggerCheckpoint.isPending ? "Starting…" : "Checkpoint now"}
+              {warmCheckpointLabel}
             </Button>
           )}
-          {showIdleHint ? (
+          {checkpointDisabledHint ? (
             <span className="text-xs text-muted-foreground">
-              Available when thread is idle
+              {checkpointDisabledHint}
             </span>
           ) : null}
         </div>
@@ -352,7 +380,11 @@ function WorkingMemoryInspectorBody({
             <strong className="font-medium text-foreground">
               Checkpoint now
             </strong>{" "}
-            when the thread is idle.
+            (or{" "}
+            <strong className="font-medium text-foreground">
+              Queue checkpoint
+            </strong>{" "}
+            during a turn) whenever you want a clean slate.
           </p>
         </div>
       )}
@@ -442,17 +474,21 @@ function FreehandCardRow({ threadId }: ExperimentalThreadContextCardProps) {
   if (!state) return null;
 
   const threadStatus = thread?.status ?? null;
+  const isBusyTurn = threadStatus === "active" || threadStatus === "starting";
   const showRecover = !state.isBlackholeRunning && state.canRecoverOverflow;
   const showCheckpoint =
     !state.isBlackholeRunning &&
     !showRecover &&
     state.enabled &&
-    threadStatus === "idle";
+    !state.pendingCheckpoint &&
+    !state.queuedWarmCheckpoint &&
+    (threadStatus === "idle" || isBusyTurn);
 
   const actionControl = showRecover ? (
     <Button
       size="sm"
       variant="outline"
+      aria-label="Recover context overflow"
       className="relative h-6 px-2 text-xs before:absolute before:-inset-y-2.5 before:-inset-x-1"
       disabled={triggerCheckpoint.isPending}
       onClick={() => void triggerCheckpoint.trigger(true)}
@@ -463,11 +499,20 @@ function FreehandCardRow({ threadId }: ExperimentalThreadContextCardProps) {
     <Button
       size="sm"
       variant="outline"
+      aria-label={
+        isBusyTurn
+          ? "Checkpoint after current turn"
+          : "Checkpoint now"
+      }
       className="relative h-6 px-2 text-xs before:absolute before:-inset-y-2.5 before:-inset-x-1"
       disabled={triggerCheckpoint.isPending}
       onClick={() => void triggerCheckpoint.trigger(false)}
     >
-      {triggerCheckpoint.isPending ? "Starting…" : "Checkpoint"}
+      {triggerCheckpoint.isPending
+        ? isBusyTurn
+          ? "Queueing…"
+          : "Starting…"
+        : "Checkpoint"}
     </Button>
   ) : undefined;
 
@@ -490,9 +535,11 @@ function FreehandCardRow({ threadId }: ExperimentalThreadContextCardProps) {
           : formatCompactTokens(state.lastUsedTokens)
         : state.pendingCheckpoint
           ? "Staged"
-          : state.checkpointCount === 0
-            ? "Ready"
-            : undefined;
+          : state.queuedWarmCheckpoint
+            ? "Queued"
+            : state.checkpointCount === 0
+              ? "Ready"
+              : undefined;
 
   return (
     <>
@@ -583,15 +630,28 @@ function FreehandBannerAction({
   const state = query.data;
   if (!state || state.isBlackholeRunning) return null;
 
+  const threadStatus = thread?.status ?? null;
+  const isBusyTurn = threadStatus === "active" || threadStatus === "starting";
   const showRecover = state.canRecoverOverflow;
   const showCheckpoint =
-    !showRecover && state.enabled && thread?.status === "idle";
+    !showRecover &&
+    state.enabled &&
+    !state.pendingCheckpoint &&
+    !state.queuedWarmCheckpoint &&
+    (threadStatus === "idle" || isBusyTurn);
   if (!showRecover && !showCheckpoint) return null;
 
   return (
     <Button
       size="sm"
       variant="outline"
+      aria-label={
+        showRecover
+          ? "Recover context overflow"
+          : isBusyTurn
+            ? "Checkpoint after current turn"
+            : "Checkpoint now"
+      }
       className="relative h-6 px-2 text-xs before:absolute before:-inset-y-2.5 before:-inset-x-1"
       disabled={triggerCheckpoint.isPending}
       onClick={() => void triggerCheckpoint.trigger(showRecover)}
@@ -599,7 +659,9 @@ function FreehandBannerAction({
       {triggerCheckpoint.isPending
         ? showRecover
           ? "Recovering…"
-          : "Starting…"
+          : isBusyTurn
+            ? "Queueing…"
+            : "Starting…"
         : showRecover
           ? "Recover"
           : "Checkpoint"}

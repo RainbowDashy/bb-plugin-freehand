@@ -8,6 +8,7 @@ import {
 import {
   FREEHAND_MIGRATIONS,
   RECALL_MAX_CHARS,
+  eventRowToRecallEntry,
   extractUnifiedDiffPaths,
   getTouchedFilesSummary,
   indexThreadEvents,
@@ -339,5 +340,75 @@ describe("recall FTS5 store, sanitization, and footer compiler", () => {
       expect(Buffer.byteLength(res, "utf8")).toBeLessThanOrEqual(MAX_INSTRUCTIONS_BYTES);
       expect(loneSurrogateRe.test(res)).toBe(false);
     }
+  });
+
+  it("omits visibility:'agent-only' input parts from recall_entries", () => {
+    const hiddenOnlyEvent = {
+      id: "ev_hidden",
+      threadId: "thr_vis",
+      seq: 10,
+      createdAt: 1_000,
+      scope: { kind: "thread" },
+      type: "client/turn/requested",
+      data: {
+        direction: "outbound",
+        requestId: "req_hidden",
+        initiator: "user",
+        senderThreadId: null,
+        source: "tell",
+        target: { kind: "new-turn" },
+        execution: {
+          model: "gemini-4-carbon",
+          permissionMode: "accept-edits",
+          reasoningLevel: "high",
+          serviceTier: "default",
+          source: "client/turn/requested",
+        },
+        input: [
+          {
+            type: "text",
+            text: "The user requested a FreeHand working-memory checkpoint now.",
+            mentions: [],
+            visibility: "agent-only",
+          },
+        ],
+        request: { method: "turn/start", params: {} },
+      },
+    } as unknown as ThreadEventRow;
+
+    expect(eventRowToRecallEntry(hiddenOnlyEvent)).toBeNull();
+
+    const mixedEvent = {
+      ...hiddenOnlyEvent,
+      id: "ev_mixed",
+      seq: 11,
+      data: {
+        ...(hiddenOnlyEvent as Extract<ThreadEventRow, { type: "client/turn/requested" }>).data,
+        requestId: "req_mixed",
+        input: [
+          {
+            type: "text",
+            text: "Hidden system instruction",
+            mentions: [],
+            visibility: "agent-only",
+          },
+          {
+            type: "text",
+            text: "Visible user request",
+            mentions: [],
+          },
+        ],
+      },
+    } as unknown as ThreadEventRow;
+
+    const mixedEntry = eventRowToRecallEntry(mixedEvent);
+    expect(mixedEntry).not.toBeNull();
+    expect(mixedEntry?.kind).toBe("user");
+    expect(mixedEntry?.body).toBe("Visible user request");
+    expect(mixedEntry?.body).not.toContain("Hidden system instruction");
+
+    indexThreadEvents(db, [hiddenOnlyEvent, mixedEvent]);
+    expect(runRecallQuery(db, "thr_vis", "FreeHand working-memory")).toContain("No recall matches");
+    expect(runRecallQuery(db, "thr_vis", "Visible user request")).toContain("#11");
   });
 });

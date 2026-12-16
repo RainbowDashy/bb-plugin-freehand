@@ -48,7 +48,7 @@ Clearing the provider session does not throw history away. FreeHand indexes ever
 Most of the time you do not need to touch anything. FreeHand turns on by default for main frontier-model threads, and stays off on Side Chats and small fast models (Haiku, Flash, Mini) where self-managed resets hurt quality. Just steer and correct the agent in chat as usual.
 
 - **FreeHand pill in BB.** Sitting above the composer (or in the Thread Context Card on wide panes), it shows live context size, cache hit share, and checkpoint count.
-- **Checkpoint button.** Available when a thread is idle. If context has grown heavy and you are about to start the next piece of work, click **Checkpoint** to wake the warm, cached agent for one short turn so it writes its own `pinned` and `brief` before clearing.
+- **Checkpoint button.** Available when a thread is idle or mid-turn. If context has grown heavy, click **Checkpoint** (or **Queue checkpoint** in the inspector during an active turn) to send a hidden `agent-only` prompt—with no fake user bubble in chat—that wakes the warm, cached agent for one short turn to write its own `pinned` and `brief` before clearing, queueing cleanly behind the current turn if busy.
 - **Working memory inspector.** Click the FreeHand row to read what the agent currently holds in `Pinned`, `Brief`, `Mechanical Ground Truth`, and past `CP #1..#K` history, forget active working memory, or turn FreeHand off for that thread.
 - **Starting completely fresh.** Running BB's normal **Clear context** (`bb thread clear`) drops FreeHand's active working memory too, so a manual clear gives you a blank slate.
 
@@ -56,7 +56,7 @@ Most of the time you do not need to touch anything. FreeHand turns on by default
 
 ```bash
 bb freehand status              # (or `bb freehand meter`) tokens, ceiling, cache %, CP #, and host hooks
-bb freehand checkpoint          # ask an idle thread's warm agent to checkpoint now (`--recover` if overflowed)
+bb freehand checkpoint          # send or queue a hidden agent-only warm checkpoint (`--recover` if overflowed)
 bb freehand brief               # print active Pinned + Brief (`--reset` to forget it)
 bb freehand recall "auth token" # search the thread's full history (`#seq`, `mode:touched`, `checkpoint:1`, etc.)
 bb freehand hooks sync          # reconcile or `uninstall` CLI meter hooks across connected hosts

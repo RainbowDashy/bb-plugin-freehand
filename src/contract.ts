@@ -121,6 +121,7 @@ export const threadInspectorStateSchema = z
     mechanicalFooter: z.string().nullable(),
     checkpointCount: z.number().int().nonnegative(),
     pendingCheckpoint: z.boolean(),
+    queuedWarmCheckpoint: z.boolean(),
     lastUsedTokens: z.number().int().nonnegative(),
     lastCachedTokens: z.number().int().nonnegative(),
     contextWindowTokens: z.number().int().nonnegative().nullable(),
@@ -151,6 +152,7 @@ export const appRpcContract = defineRpcContract({
       .object({
         ok: z.literal(true),
         mode: z.enum(["warm_prompt", "overflow_recovery"]),
+        delivery: z.enum(["sent", "queued", "recovered"]),
         message: z.string(),
       })
       .strict(),

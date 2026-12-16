@@ -36,6 +36,14 @@ interface TestEnv {
     taskType: string;
   }>;
   queuedMessages: Array<ReturnType<typeof makeQueueEntry>>;
+  threadStatusById: Map<
+    string,
+    "pending" | "starting" | "active" | "idle" | "stopping" | "error"
+  >;
+  pluginMetadataByThread: Map<string, Record<string, unknown>>;
+  nextQueueId: number;
+  deletedQueuedIds: Array<{ threadId: string; queuedMessageId: string }>;
+  callOrder: string[];
   blackholeEnabled: boolean;
   systemSubscribers: Array<(ev: { entity: "system"; type: "changed"; changes: readonly string[] }) => void>;
   environmentSubscribers: Array<(ev: { entity: "environment"; type: "changed"; id?: string; changes: readonly string[] }) => void>;
@@ -56,6 +64,11 @@ async function setupServer(options?: {
     nextSeq: 1,
     backgroundTasks: [],
     queuedMessages: [],
+    threadStatusById: new Map(),
+    pluginMetadataByThread: new Map(),
+    nextQueueId: 1,
+    deletedQueuedIds: [],
+    callOrder: [],
     blackholeEnabled: options?.blackholeEnabled ?? false,
     systemSubscribers: [],
     environmentSubscribers: [],
@@ -168,11 +181,20 @@ async function setupServer(options?: {
             projectId: "proj_1",
             environmentId: "env_1",
             providerId: "antigravity-plus",
-            status: "idle",
+            status: env.threadStatusById.get(threadId) ?? "idle",
           }),
-        getPluginMetadata: async () => ({ metadata: {} }) as never,
-        updatePluginMetadata: async ({ set }) => ({ metadata: set ?? {} }) as never,
+        getPluginMetadata: async ({ threadId }) =>
+          ({ metadata: env.pluginMetadataByThread.get(threadId) ?? {} }) as never,
+        updatePluginMetadata: async ({ threadId, set }) => {
+          const next = {
+            ...(env.pluginMetadataByThread.get(threadId) ?? {}),
+            ...(set ?? {}),
+          };
+          env.pluginMetadataByThread.set(threadId, next);
+          return { metadata: next } as never;
+        },
         clearContext: async ({ threadId }) => {
+          env.callOrder.push(`clearContext:${threadId}`);
           env.pushEvent(threadId, {
             scope: { kind: "thread" },
             type: "thread/context/cleared",
@@ -180,12 +202,38 @@ async function setupServer(options?: {
           } as never);
           return { ok: true };
         },
-        send: async () => ({ ok: true, delivery: "sent", messageSequence: 999 }) as never,
+        send: async (args) => {
+          const status = env.threadStatusById.get(args.threadId) ?? "idle";
+          if (
+            args.mode === "queue-if-active" &&
+            (status === "active" || status === "starting")
+          ) {
+            const entry = makeQueueEntry({
+              id: `q_${env.nextQueueId++}`,
+              threadId: args.threadId,
+              originPluginId: args.originPluginId ?? null,
+              content: args.input as never,
+              state: "queued",
+            });
+            env.queuedMessages.push(entry);
+            return { ok: true, delivery: "queued", queuedMessage: entry } as never;
+          }
+          return { ok: true, delivery: "sent", messageSequence: 999 } as never;
+        },
         experimental_backgroundTasks: {
           list: async () => ({ backgroundTasks: env.backgroundTasks }),
         },
         queuedMessages: {
-          list: async () => env.queuedMessages,
+          list: async ({ threadId }) =>
+            env.queuedMessages.filter((q) => q.threadId === threadId),
+          delete: async ({ threadId, queuedMessageId }) => {
+            env.callOrder.push(`queuedMessages.delete:${threadId}:${queuedMessageId}`);
+            env.deletedQueuedIds.push({ threadId, queuedMessageId });
+            env.queuedMessages = env.queuedMessages.filter(
+              (q) => !(q.threadId === threadId && q.id === queuedMessageId),
+            );
+            return { ok: true };
+          },
         },
         events: {
           list: async ({ threadId, afterSeq, order, types, limit }) => {
@@ -852,5 +900,255 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
     );
     expect(state.checkpoints).toHaveLength(1);
     expect(state.checkpoints[0]?.triggerKind).toBe("agent");
+  });
+
+  it("sends hidden agent-only warm checkpoint on idle thread with queue-if-active and records user_warm", async () => {
+    const { harness } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    const res = await harness.behavior.callRpc("triggerCheckpoint", {
+      threadId: "thr_idle_warm",
+      recover: false,
+    });
+    expect(res).toEqual({
+      ok: true,
+      mode: "warm_prompt",
+      delivery: "sent",
+      message: "Started FreeHand checkpoint.",
+    });
+
+    const sends = harness.inspection.sdk.callsTo("threads.send");
+    expect(sends).toHaveLength(1);
+    expect(sends[0]![0]).toMatchObject({
+      threadId: "thr_idle_warm",
+      mode: "queue-if-active",
+      originPluginId: "freehand",
+      input: [
+        {
+          type: "text",
+          mentions: [],
+          visibility: "agent-only",
+        },
+      ],
+    });
+    const sentPart = (
+      sends[0]![0] as { input: Array<{ type: string; text?: string; visibility?: string }> }
+    ).input[0]!;
+    expect(sentPart.text).toContain("FreeHand working-memory checkpoint");
+
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Idle warm checkpoint brief" },
+      { threadId: "thr_idle_warm", projectId: "proj_1" },
+    );
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_idle_warm",
+        projectId: "proj_1",
+        environmentId: "env_1",
+      }),
+      lastAssistantText: "Checkpointed.",
+    });
+
+    const state = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_idle_warm" }),
+    );
+    expect(state.queuedWarmCheckpoint).toBe(false);
+    expect(state.checkpoints).toHaveLength(1);
+    expect(state.checkpoints[0]?.triggerKind).toBe("user_warm");
+  });
+
+  it("queues warm checkpoint on active thread, deduplicates clicks, and preserves user_warm across Turn 1 idle into Turn 2 dispatch", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    env.threadStatusById.set("thr_active_warm", "active");
+
+    const first = await harness.behavior.callRpc("triggerCheckpoint", {
+      threadId: "thr_active_warm",
+      recover: false,
+    });
+    expect(first).toEqual({
+      ok: true,
+      mode: "warm_prompt",
+      delivery: "queued",
+      message: "Queued FreeHand checkpoint for when the current turn finishes.",
+    });
+    expect(harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+
+    const queuedState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_active_warm" }),
+    );
+    expect(queuedState.queuedWarmCheckpoint).toBe(true);
+
+    // Repeated click while queued deduplicates without calling threads.send again
+    const second = await harness.behavior.callRpc("triggerCheckpoint", {
+      threadId: "thr_active_warm",
+      recover: false,
+    });
+    expect(second).toEqual({
+      ok: true,
+      mode: "warm_prompt",
+      delivery: "queued",
+      message: "FreeHand checkpoint is already queued for when the current turn finishes.",
+    });
+    expect(harness.inspection.sdk.callsTo("threads.send")).toHaveLength(1);
+
+    // Turn 1 finishes without staging a checkpoint -> thread.idle must NOT lose the queued warm intent
+    env.threadStatusById.set("thr_active_warm", "idle");
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_active_warm",
+        projectId: "proj_1",
+        environmentId: "env_1",
+      }),
+      lastAssistantText: "Turn 1 done.",
+    });
+
+    // BB drains the queued warm checkpoint into Turn 2 via message.dispatch
+    const queuedEntry = env.queuedMessages.find((q) => q.threadId === "thr_active_warm")!;
+    expect(queuedEntry).toBeDefined();
+    env.queuedMessages = env.queuedMessages.filter((q) => q.id !== queuedEntry.id);
+    env.threadStatusById.set("thr_active_warm", "active");
+
+    const dispatchHook = harness.inspection.registrations.hooks["message.dispatch"]!;
+    const dispatchDecision = await dispatchHook(
+      makeMessageDispatchHookContext({
+        thread: makeThreadResponse({ id: "thr_active_warm", projectId: "proj_1" }),
+        originPluginId: "freehand",
+        input: {
+          blocks: queuedEntry.content,
+          text: "",
+        },
+        queuedMessages: [queuedEntry],
+      }),
+    );
+    expect(dispatchDecision).toEqual({ action: "proceed" });
+
+    // Agent stages checkpoint during Turn 2, then Turn 2 goes idle
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Turn 2 warm brief" },
+      { threadId: "thr_active_warm", projectId: "proj_1" },
+    );
+    env.threadStatusById.set("thr_active_warm", "idle");
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_active_warm",
+        projectId: "proj_1",
+        environmentId: "env_1",
+      }),
+      lastAssistantText: "Turn 2 checkpointed.",
+    });
+
+    const finalState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_active_warm" }),
+    );
+    expect(finalState.queuedWarmCheckpoint).toBe(false);
+    expect(finalState.checkpoints).toHaveLength(1);
+    expect(finalState.checkpoints[0]?.triggerKind).toBe("user_warm");
+  });
+
+  it("cancels redundant queued warm checkpoint before clearContext when agent autonomously checkpoints during Turn 1", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    env.threadStatusById.set("thr_auto_race", "active");
+
+    const queuedRes = await harness.behavior.callRpc("triggerCheckpoint", {
+      threadId: "thr_auto_race",
+      recover: false,
+    });
+    expect(queuedRes).toMatchObject({ ok: true, mode: "warm_prompt", delivery: "queued" });
+    expect(env.queuedMessages).toHaveLength(1);
+    const queuedId = env.queuedMessages[0]!.id;
+
+    // Agent autonomously calls freehand_checkpoint during Turn 1
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Autonomous Turn 1 brief" },
+      { threadId: "thr_auto_race", projectId: "proj_1" },
+    );
+
+    env.threadStatusById.set("thr_auto_race", "idle");
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_auto_race",
+        projectId: "proj_1",
+        environmentId: "env_1",
+      }),
+      lastAssistantText: "Autonomous checkpoint done.",
+    });
+
+    expect(env.deletedQueuedIds).toEqual([
+      { threadId: "thr_auto_race", queuedMessageId: queuedId },
+    ]);
+    expect(env.queuedMessages).toHaveLength(0);
+
+    const deleteIdx = env.callOrder.indexOf(`queuedMessages.delete:thr_auto_race:${queuedId}`);
+    const clearIdx = env.callOrder.indexOf("clearContext:thr_auto_race");
+    expect(deleteIdx).toBeGreaterThanOrEqual(0);
+    expect(clearIdx).toBeGreaterThan(deleteIdx);
+
+    const state = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_auto_race" }),
+    );
+    expect(state.queuedWarmCheckpoint).toBe(false);
+    expect(state.checkpoints).toHaveLength(1);
+    expect(state.checkpoints[0]?.triggerKind).toBe("agent");
+  });
+
+  it("cancels queued warm checkpoint on forgetWorkingMemory and refuses invalid thread states or disabled threads", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    env.threadStatusById.set("thr_forget_q", "active");
+    await harness.behavior.callRpc("triggerCheckpoint", {
+      threadId: "thr_forget_q",
+      recover: false,
+    });
+    expect(env.queuedMessages).toHaveLength(1);
+
+    await harness.behavior.callRpc("forgetWorkingMemory", {
+      threadId: "thr_forget_q",
+    });
+    expect(env.queuedMessages).toHaveLength(0);
+
+    // Refuses disabled threads
+    await harness.behavior.callRpc("setThreadEnabled", {
+      threadId: "thr_disabled",
+      enabled: false,
+    });
+    await expect(
+      harness.behavior.callRpc("triggerCheckpoint", {
+        threadId: "thr_disabled",
+        recover: false,
+      }),
+    ).rejects.toThrow("FreeHand is disabled for this thread.");
+
+    // Refuses pending, stopping, and error states
+    env.threadStatusById.set("thr_pending", "pending");
+    await expect(
+      harness.behavior.callRpc("triggerCheckpoint", {
+        threadId: "thr_pending",
+        recover: false,
+      }),
+    ).rejects.toThrow("Thread has not started yet; nothing to checkpoint.");
+
+    env.threadStatusById.set("thr_stopping", "stopping");
+    await expect(
+      harness.behavior.callRpc("triggerCheckpoint", {
+        threadId: "thr_stopping",
+        recover: false,
+      }),
+    ).rejects.toThrow("Thread is currently stopping");
+
+    env.threadStatusById.set("thr_error", "error");
+    await expect(
+      harness.behavior.callRpc("triggerCheckpoint", {
+        threadId: "thr_error",
+        recover: false,
+      }),
+    ).rejects.toThrow("Thread is in error state");
   });
 });
