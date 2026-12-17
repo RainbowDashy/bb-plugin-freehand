@@ -129,6 +129,7 @@ export const threadInspectorStateSchema = z
     effectiveCeilingTokens: z.number().int().nonnegative().nullable(),
     providerId: z.string().nullable(),
     canRecoverOverflow: z.boolean(),
+    lastCheckpointError: z.string().nullable(),
     checkpoints: z.array(checkpointSummarySchema),
   })
   .strict();

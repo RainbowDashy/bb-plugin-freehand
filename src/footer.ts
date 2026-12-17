@@ -11,6 +11,12 @@ export const STANDING_CONTRACT_LINES = [
   "- All pre-checkpoint events, outputs, diffs, and earlier checkpoints remain searchable verbatim via `freehand_recall`.",
 ].join("\n");
 
+export interface CarriedBackgroundCommand {
+  description: string;
+  command?: string | null;
+  outputFile?: string | null;
+}
+
 export interface CompileFooterArgs {
   db: Database.Database;
   threadId: string;
@@ -21,6 +27,8 @@ export interface CompileFooterArgs {
   lastAssistantText?: string | null;
   lastAssistantSeq?: number | null;
   pausedNextStep?: string | null;
+  carriedBackgroundCommands?: readonly CarriedBackgroundCommand[];
+  abortedSubagents?: readonly string[];
 }
 
 const TRUNCATION_SUFFIX = "\n…[truncated to 16 KiB]";
@@ -76,6 +84,43 @@ function formatPausedNextStepLine(pausedNextStep: string | null | undefined): st
   return `- **Planned next_step (paused for user):** ${pausedNextStep.trim().slice(0, 800)}`;
 }
 
+function formatCarriedBackgroundCommandsLine(
+  commands: readonly CarriedBackgroundCommand[] | undefined,
+): string | null {
+  if (!commands || commands.length === 0) return null;
+  const maxDisplay = 6;
+  const entries = commands.slice(0, maxDisplay).map((entry) => {
+    const details: string[] = [];
+    if (entry.command && entry.command.trim().length > 0) {
+      const oneLine = entry.command.replace(/\s+/g, " ").trim();
+      const boundedCmd = oneLine.length > 140 ? `${oneLine.slice(0, 139)}…` : oneLine;
+      details.push(`\`${boundedCmd.replace(/`/g, "'")}\``);
+    }
+    if (entry.outputFile && entry.outputFile.trim().length > 0) {
+      details.push(`log: \`${entry.outputFile.trim()}\``);
+    }
+    const detailSuffix = details.length > 0 ? ` (${details.join(", ")})` : "";
+    return `"${entry.description}"${detailSuffix}`;
+  });
+  const extra =
+    commands.length > maxDisplay ? `, +${commands.length - maxDisplay} more` : "";
+  return `- **Carried-over background commands (${commands.length}):** ${entries.join("; ")}${extra} — provider task handle reset on clear; detached daemons stay up (inspect log/port/PID directly or restart if terminated).`;
+}
+
+function formatAbortedSubagentsLine(
+  subagents: readonly string[] | undefined,
+): string | null {
+  if (!subagents || subagents.length === 0) return null;
+  const maxDisplay = 6;
+  const shown = subagents
+    .slice(0, maxDisplay)
+    .map((desc) => `"${desc}"`)
+    .join(", ");
+  const extra =
+    subagents.length > maxDisplay ? `, +${subagents.length - maxDisplay} more` : "";
+  return `- **Aborted background subagents on clear (${subagents.length}):** ${shown}${extra}.`;
+}
+
 function formatLastReplyLine(
   willAutoContinue: boolean,
   lastAssistantText: string | null | undefined,
@@ -118,6 +163,8 @@ function formatArchiveLine(
 export function compileMechanicalFooter(args: CompileFooterArgs): string {
   const candidates = [
     formatTouchedFilesLine(args.db, args.threadId),
+    formatCarriedBackgroundCommandsLine(args.carriedBackgroundCommands),
+    formatAbortedSubagentsLine(args.abortedSubagents),
     formatTrailingActionsLine(args.db, args.threadId, args.stagedAtSeq, args.idleSeq),
     formatPausedNextStepLine(args.pausedNextStep),
     formatLastReplyLine(args.willAutoContinue, args.lastAssistantText, args.lastAssistantSeq),

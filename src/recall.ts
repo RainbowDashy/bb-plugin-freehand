@@ -96,6 +96,25 @@ export const FREEHAND_MIGRATIONS: readonly string[] = [
     updated_at_ms INTEGER NOT NULL,
     PRIMARY KEY (host_id, kind, dir_path)
   )`,
+  `ALTER TABLE thread_state ADD COLUMN staged_force INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE thread_state ADD COLUMN last_session_boundary_seq INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE thread_state ADD COLUMN bg_backfilled INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE thread_state ADD COLUMN last_checkpoint_error TEXT`,
+  `ALTER TABLE thread_state ADD COLUMN draft_pinned TEXT`,
+  `ALTER TABLE thread_state ADD COLUMN draft_brief TEXT`,
+  `ALTER TABLE thread_state ADD COLUMN draft_at_seq INTEGER`,
+  `CREATE TABLE IF NOT EXISTS bg_tasks (
+    thread_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    opened_seq INTEGER NOT NULL,
+    task_type TEXT NOT NULL,
+    description TEXT NOT NULL,
+    parent_tool_call_id TEXT,
+    command TEXT,
+    output_file TEXT,
+    settled INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (thread_id, item_id)
+  )`,
 ];
 
 export type RecallEntryKind = "user" | "assistant" | "tool" | "diff" | "system";

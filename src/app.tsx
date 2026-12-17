@@ -56,6 +56,8 @@ function formatStatusDetails(state: ThreadInspectorState): string {
     parts.push("Checkpoint staged");
   } else if (state.queuedWarmCheckpoint) {
     parts.push("Checkpoint queued");
+  } else if (state.lastCheckpointError) {
+    parts.push("Last checkpoint skipped");
   } else if (state.lastUsedTokens === 0 && state.checkpointCount === 0) {
     parts.push("Ready");
   }
@@ -236,6 +238,21 @@ function WorkingMemoryInspectorBody({
           FreeHand is paused because{" "}
           <strong className="font-medium text-foreground">Blackhole</strong> is
           enabled. Disable Blackhole in Installed Plugins to activate FreeHand.
+        </div>
+      ) : null}
+
+      {!state.isBlackholeRunning &&
+      !state.pendingCheckpoint &&
+      !state.queuedWarmCheckpoint &&
+      state.lastCheckpointError ? (
+        <div
+          role="status"
+          className="mb-3 rounded-sm border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs leading-relaxed text-muted-foreground"
+        >
+          <strong className="font-medium text-foreground">
+            Last checkpoint skipped:
+          </strong>{" "}
+          {state.lastCheckpointError}
         </div>
       ) : null}
 

@@ -33,7 +33,7 @@ When an agent finishes a noisy phase like log digging or debugging and decides s
 
 - **`pinned`** carries your original goal and hard constraints forward automatically across checkpoints so early rules do not fade after two or three resets.
 - **`brief`** holds current state, key decisions, exact file paths, and dead ends to avoid.
-- **Mechanical ground truth** is appended by BB automatically: every touched file, any tool calls made after staging the checkpoint, the last reply shown to you (so "do option 2" still makes sense on the next turn), and archive sequence numbers.
+- **Mechanical ground truth** is appended by BB automatically: every touched file, carried-over background commands (such as dev servers), any tool calls made after staging the checkpoint, the last reply shown to you (so "do option 2" still makes sense on the next turn), and archive sequence numbers.
 
 Once the turn goes idle, BB clears the live provider session and loads that working memory into the fresh one. If the agent passed a `next_step` prompt and you have not queued a message of your own, BB starts the next phase automatically, up to 3 unattended hops before pausing to check in with you.
 

@@ -377,9 +377,15 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
     const { harness, env } = await setupServer({ settings: { maxAutoCheckpoints: 1 } });
     disposers.push(() => harness.lifecycle.dispose());
 
-    // 1. Background task refuses checkpoint
+    // 1. Live background subagent refuses checkpoint by default (unless force: true)
     env.backgroundTasks = [
-      { description: "dev server", itemId: "bg_1", stoppable: true, taskStatus: "running", taskType: "command" },
+      {
+        description: "code reviewer subagent",
+        itemId: "bg_sub_1",
+        stoppable: true,
+        taskStatus: "running",
+        taskType: "local_subagent",
+      },
     ];
     const bgRes = await harness.behavior.callAgentTool(
       "freehand_checkpoint",
@@ -1150,5 +1156,289 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
         recover: false,
       }),
     ).rejects.toThrow("Thread is in error state");
+  });
+
+  it("carries over live local_bash background commands across checkpoint without re-carrying across CP #2", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    env.pushEvent("thr_carry", {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_carry_1" },
+    } as never);
+    env.pushEvent("thr_carry", {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "item/completed",
+      data: {
+        providerThreadId: "prov_carry_1",
+        item: {
+          type: "commandExecution",
+          id: "cmd_http_1",
+          command: "python3 -m http.server 18426 --bind 127.0.0.1",
+          cwd: "/repo",
+          status: "completed",
+          approvalStatus: null,
+          exitCode: 0,
+        },
+      },
+    } as never);
+    env.pushEvent("thr_carry", {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "item/started",
+      data: {
+        providerThreadId: "prov_carry_1",
+        item: {
+          type: "backgroundTask",
+          id: "bg_http_1",
+          familyId: "task_147",
+          taskType: "local_bash",
+          description: "Start gesture prototype HTTP server",
+          status: "pending",
+          taskStatus: "running",
+          skipTranscript: false,
+          foreground: false,
+          outputFile: "/tmp/tasks/task-147.log",
+          parentToolCallId: "cmd_http_1",
+        },
+      },
+    } as never);
+
+    env.backgroundTasks = [
+      {
+        description: "Start gesture prototype HTTP server",
+        itemId: "bg_http_1",
+        stoppable: false,
+        taskStatus: "running",
+        taskType: "local_bash",
+      },
+    ];
+
+    const staged = await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { pinned: "Prototype IME", brief: "Phase 1 prototype ready." },
+      { threadId: "thr_carry", projectId: "proj_1" },
+    );
+    expect(String(staged)).toContain("Checkpoint #1 staged");
+
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_carry",
+        projectId: "proj_1",
+        environmentId: "env_1",
+      }),
+      lastAssistantText: "Checkpointed with dev server running.",
+    });
+
+    const cp1State = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_carry" }),
+    );
+    expect(cp1State.checkpointCount).toBe(1);
+    expect(cp1State.lastCheckpointError).toBeNull();
+    expect(cp1State.mechanicalFooter).toContain("Carried-over background commands (1):");
+    expect(cp1State.mechanicalFooter).toContain("Start gesture prototype HTTP server");
+    expect(cp1State.mechanicalFooter).toContain("python3 -m http.server 18426 --bind 127.0.0.1");
+    expect(cp1State.mechanicalFooter).toContain("/tmp/tasks/task-147.log");
+
+    // Second checkpoint while the pre-CP #1 timeline card remains unclosed does NOT re-carry it forever
+    const staged2 = await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Phase 2 layout comparison ready." },
+      { threadId: "thr_carry", projectId: "proj_1" },
+    );
+    expect(String(staged2)).toContain("Checkpoint #2 staged");
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_carry",
+        projectId: "proj_1",
+        environmentId: "env_1",
+      }),
+      lastAssistantText: "Phase 2 checkpointed.",
+    });
+
+    const cp2State = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_carry" }),
+    );
+    expect(cp2State.checkpointCount).toBe(2);
+    expect(cp2State.mechanicalFooter).not.toContain("Carried-over background commands");
+  });
+
+  it("ignores stale pre-reload background tasks (both local_bash and local_subagent) across thread/identity reload", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    env.pushEvent("thr_zombie", {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_z_1" },
+    } as never);
+    env.pushEvent("thr_zombie", {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "item/started",
+      data: {
+        providerThreadId: "prov_z_1",
+        item: {
+          type: "backgroundTask",
+          id: "bg_old_bash",
+          taskType: "local_bash",
+          description: "Old orphaned HTTP server",
+          status: "pending",
+          taskStatus: "running",
+          skipTranscript: false,
+          foreground: false,
+        },
+      },
+    } as never);
+    env.pushEvent("thr_zombie", {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "item/started",
+      data: {
+        providerThreadId: "prov_z_1",
+        item: {
+          type: "backgroundTask",
+          id: "bg_old_sub",
+          taskType: "local_subagent",
+          description: "Old orphaned subagent",
+          status: "pending",
+          taskStatus: "running",
+          skipTranscript: false,
+          foreground: false,
+        },
+      },
+    } as never);
+    // Provider session reloaded later (wiping tracker without closing timeline items)
+    env.pushEvent("thr_zombie", {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_z_1" },
+    } as never);
+
+    env.backgroundTasks = [
+      {
+        description: "Old orphaned HTTP server",
+        itemId: "bg_old_bash",
+        stoppable: false,
+        taskStatus: "running",
+        taskType: "local_bash",
+      },
+      {
+        description: "Old orphaned subagent",
+        itemId: "bg_old_sub",
+        stoppable: false,
+        taskStatus: "running",
+        taskType: "local_subagent",
+      },
+    ];
+
+    const staged = await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Clean brief despite pre-reload zombies." },
+      { threadId: "thr_zombie", projectId: "proj_1" },
+    );
+    expect(String(staged)).toContain("Checkpoint #1 staged");
+
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_zombie",
+        projectId: "proj_1",
+        environmentId: "env_1",
+      }),
+      lastAssistantText: "Done.",
+    });
+
+    const state = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_zombie" }),
+    );
+    expect(state.checkpointCount).toBe(1);
+    expect(state.mechanicalFooter).not.toContain("Old orphaned");
+  });
+
+  it("surfaces lastCheckpointError, salvages rejected draft brief on manual --recover, and supports force:true subagent override", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    env.backgroundTasks = [
+      {
+        description: "Active researcher subagent",
+        itemId: "bg_live_sub",
+        stoppable: false,
+        taskStatus: "running",
+        taskType: "local_subagent",
+      },
+    ];
+
+    // 1. Warm checkpoint turn hits active subagent refusal and ends idle -> surfaces lastCheckpointError
+    await harness.behavior.callRpc("triggerCheckpoint", {
+      threadId: "thr_salvage",
+      recover: false,
+    });
+    const refused = await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      {
+        pinned: "Keep strict proofs",
+        brief: "Synthesized 20k-word Plamondon gesture findings.",
+      },
+      { threadId: "thr_salvage", projectId: "proj_1" },
+    );
+    expect(refused).toMatchObject({ isError: true });
+
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_salvage",
+        projectId: "proj_1",
+        environmentId: "env_1",
+      }),
+      lastAssistantText: "Blocked by active subagent.",
+    });
+
+    const errState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_salvage" }),
+    );
+    expect(errState.lastCheckpointError).toContain("Active researcher subagent");
+
+    // 2. Manual --recover salvages the model-authored draft pinned + brief instead of generic overflow copy
+    const recRes = await harness.behavior.callRpc("triggerCheckpoint", {
+      threadId: "thr_salvage",
+      recover: true,
+    });
+    expect(recRes).toMatchObject({
+      ok: true,
+      mode: "overflow_recovery",
+      delivery: "recovered",
+    });
+
+    const recoveredState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_salvage" }),
+    );
+    expect(recoveredState.checkpointCount).toBe(1);
+    expect(recoveredState.lastCheckpointError).toBeNull();
+    expect(recoveredState.pinned).toBe("Keep strict proofs");
+    expect(recoveredState.brief).toBe("Synthesized 20k-word Plamondon gesture findings.");
+    expect(recoveredState.mechanicalFooter).toContain(
+      '**Aborted background subagents on clear (1):** "Active researcher subagent"',
+    );
+
+    // 3. Passing force: true aborts live subagent intentionally and records it in footer
+    const forced = await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Forced checkpoint past subagent.", force: true },
+      { threadId: "thr_force_sub", projectId: "proj_1" },
+    );
+    expect(String(forced)).toContain("Checkpoint #1 staged");
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_force_sub",
+        projectId: "proj_1",
+        environmentId: "env_1",
+      }),
+      lastAssistantText: "Forced checkpoint complete.",
+    });
+    const forcedState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_force_sub" }),
+    );
+    expect(forcedState.checkpointCount).toBe(1);
+    expect(forcedState.mechanicalFooter).toContain(
+      '**Aborted background subagents on clear (1):** "Active researcher subagent"',
+    );
   });
 });

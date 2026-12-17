@@ -22,6 +22,7 @@ import {
 import {
   buildConfiguredInstructions,
   compileMechanicalFooter,
+  type CarriedBackgroundCommand,
 } from "./footer.js";
 import {
   FREEHAND_MIGRATIONS,
@@ -43,6 +44,16 @@ const SMALL_MODEL_RE = /(?:^|[^a-z0-9])(haiku|flash|luna|mini)(?:$|[^a-z0-9]|_)/
 const MIN_AUTO_CONTINUE_TOKENS = 20_000;
 const MIN_AUTO_CONTINUE_TOOL_CALLS = 4;
 const CACHE_TTL_MS = 30_000;
+const MAX_RECENT_COMMANDS = 256;
+
+function isBackgroundAgentTaskType(taskType: string): boolean {
+  return (
+    taskType === "local_agent" ||
+    taskType === "local_subagent" ||
+    taskType === "agent" ||
+    taskType === "subagent"
+  );
+}
 
 const WARM_CHECKPOINT_PROMPT = [
   "The user requested a FreeHand working-memory checkpoint now.",
@@ -55,17 +66,21 @@ export const freehandCheckpointParams = z.object({
     .string()
     .min(1)
     .max(10_000)
-    .describe("State, findings, paths, dead ends."),
+    .describe("State, paths, dead ends."),
   pinned: z
     .string()
     .max(2_000)
     .optional()
-    .describe("Goal & constraints (sticky)."),
+    .describe("Sticky goal & rules."),
   next_step: z
     .string()
     .max(2_000)
     .optional()
-    .describe("Next prompt; omit to wait."),
+    .describe("Next prompt."),
+  force: z
+    .boolean()
+    .optional()
+    .describe("Abort subagents."),
 });
 
 export const freehandRecallParams = z.object({
@@ -78,8 +93,7 @@ export const freehandRecallParams = z.object({
     .number()
     .int()
     .min(0)
-    .optional()
-    .describe("Offset."),
+    .optional(),
 });
 
 interface ThreadStateRow {
@@ -104,6 +118,13 @@ interface ThreadStateRow {
   staged_next_step: string | null;
   staged_paused_next_step: string | null;
   staged_at_seq: number | null;
+  staged_force: number;
+  last_session_boundary_seq: number;
+  bg_backfilled: number;
+  last_checkpoint_error: string | null;
+  draft_pinned: string | null;
+  draft_brief: string | null;
+  draft_at_seq: number | null;
   last_indexed_seq: number;
   last_used_tokens: number;
   last_cached_tokens: number;
@@ -147,11 +168,45 @@ function createKeyedMutex() {
   };
 }
 
-function clearStagedCheckpoint(db: Database.Database, threadId: string): void {
+interface BgTaskRow {
+  thread_id: string;
+  item_id: string;
+  opened_seq: number;
+  task_type: string;
+  description: string;
+  parent_tool_call_id: string | null;
+  command: string | null;
+  output_file: string | null;
+  settled: number;
+}
+
+function clearStagedCheckpoint(
+  db: Database.Database,
+  threadId: string,
+  checkpointError?: string | null,
+): void {
+  if (checkpointError !== undefined) {
+    db.prepare(
+      `UPDATE thread_state
+       SET pending_checkpoint = 0,
+           warm_checkpoint_requested = 0,
+           staged_force = 0,
+           staged_pinned = NULL,
+           staged_brief = NULL,
+           staged_next_step = NULL,
+           staged_paused_next_step = NULL,
+           staged_at_seq = NULL,
+           last_checkpoint_error = ?,
+           updated_at_ms = ?
+       WHERE thread_id = ?`,
+    ).run(checkpointError, Date.now(), threadId);
+    return;
+  }
   db.prepare(
     `UPDATE thread_state
      SET pending_checkpoint = 0,
          warm_checkpoint_requested = 0,
+         staged_force = 0,
          staged_pinned = NULL,
          staged_brief = NULL,
          staged_next_step = NULL,
@@ -273,15 +328,148 @@ export default async function plugin(bb: BbPluginApi) {
     string,
     { path: string | null; hostId: string | null; expiresAtMs: number }
   >();
-  let envProfileDirsCache: {
+  type ScannedEnvProfileDirs = {
     gemini: string[];
     claude: string[];
     codex: string[];
     pi: string[];
     omp: string[];
     expiresAtMs: number;
-  } | null = null;
+  };
+  let envProfileDirsCache: ScannedEnvProfileDirs | null = null;
+  let envProfileDirsInflight: Promise<ScannedEnvProfileDirs> | null = null;
+  let envProfileScanGen = 0;
+  const recentCommandsByItemId = new Map<string, string>();
   const sdkUnsubscribers: Array<() => void> = [];
+
+  function rememberRecentCommand(itemId: string, command: string): void {
+    const key = itemId.trim();
+    const cmd = command.trim();
+    if (!key || !cmd) return;
+    if (recentCommandsByItemId.has(key)) {
+      recentCommandsByItemId.delete(key);
+    } else if (recentCommandsByItemId.size >= MAX_RECENT_COMMANDS) {
+      const oldest = recentCommandsByItemId.keys().next().value;
+      if (oldest !== undefined) {
+        recentCommandsByItemId.delete(oldest);
+      }
+    }
+    recentCommandsByItemId.set(key, cmd);
+  }
+
+  function indexBgTaskEvents(
+    threadId: string,
+    events: readonly ThreadEventRow[],
+  ): { maxBoundarySeq: number } {
+    let maxBoundarySeq = 0;
+    const batchCommands = new Map<string, string>();
+
+    const upsertBgStmt = db.prepare(
+      `INSERT INTO bg_tasks (
+         thread_id, item_id, opened_seq, task_type, description,
+         parent_tool_call_id, command, output_file, settled
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(thread_id, item_id) DO UPDATE SET
+         opened_seq = CASE
+           WHEN excluded.opened_seq > 0 AND bg_tasks.opened_seq > 0
+             THEN MIN(bg_tasks.opened_seq, excluded.opened_seq)
+           ELSE MAX(bg_tasks.opened_seq, excluded.opened_seq)
+         END,
+         task_type = COALESCE(NULLIF(excluded.task_type, ''), bg_tasks.task_type),
+         description = COALESCE(NULLIF(excluded.description, ''), bg_tasks.description),
+         parent_tool_call_id = COALESCE(excluded.parent_tool_call_id, bg_tasks.parent_tool_call_id),
+         command = COALESCE(excluded.command, bg_tasks.command),
+         output_file = COALESCE(excluded.output_file, bg_tasks.output_file),
+         settled = MAX(bg_tasks.settled, excluded.settled)`,
+    );
+    const fillCommandByParentStmt = db.prepare(
+      `UPDATE bg_tasks
+       SET command = COALESCE(command, ?)
+       WHERE thread_id = ? AND parent_tool_call_id = ?`,
+    );
+
+    const runTx = db.transaction((rows: readonly ThreadEventRow[]) => {
+      for (const ev of rows) {
+        switch (ev.type) {
+          case "thread/started": {
+            if (ev.seq > maxBoundarySeq) maxBoundarySeq = ev.seq;
+            break;
+          }
+          case "thread/identity": {
+            if (!hasParentToolCallId(ev.data) && ev.seq > maxBoundarySeq) {
+              maxBoundarySeq = ev.seq;
+            }
+            break;
+          }
+          case "thread/context/cleared": {
+            if (ev.seq > maxBoundarySeq) maxBoundarySeq = ev.seq;
+            break;
+          }
+          case "item/started":
+          case "item/completed": {
+            const item = ev.data.item;
+            if (item.type === "commandExecution") {
+              batchCommands.set(item.id, item.command);
+              rememberRecentCommand(item.id, item.command);
+              fillCommandByParentStmt.run(item.command, threadId, item.id);
+            } else if (item.type === "backgroundTask") {
+              const parentId = item.parentToolCallId ?? null;
+              const cmd = parentId
+                ? (batchCommands.get(parentId) ?? recentCommandsByItemId.get(parentId) ?? null)
+                : null;
+              const isSettled =
+                ev.type === "item/completed" ||
+                (item.taskStatus !== "running" &&
+                  item.taskStatus !== "pending" &&
+                  item.taskStatus !== "paused");
+              upsertBgStmt.run(
+                threadId,
+                item.id,
+                ev.seq,
+                item.taskType,
+                item.description,
+                parentId,
+                cmd,
+                item.outputFile ?? null,
+                isSettled ? 1 : 0,
+              );
+            }
+            break;
+          }
+          case "item/backgroundTask/progress":
+          case "item/backgroundTask/completed": {
+            const item = ev.data.item;
+            const parentId = item.parentToolCallId ?? null;
+            const cmd = parentId
+              ? (batchCommands.get(parentId) ?? recentCommandsByItemId.get(parentId) ?? null)
+              : null;
+            const isSettled =
+              ev.type === "item/backgroundTask/completed" ||
+              (item.taskStatus !== "running" &&
+                item.taskStatus !== "pending" &&
+                item.taskStatus !== "paused");
+            upsertBgStmt.run(
+              threadId,
+              item.id,
+              0,
+              item.taskType,
+              item.description,
+              parentId,
+              cmd,
+              item.outputFile ?? null,
+              isSettled ? 1 : 0,
+            );
+            break;
+          }
+          default:
+            break;
+        }
+      }
+    });
+
+    runTx(events);
+    return { maxBoundarySeq };
+  }
 
   function ensureThreadStateRow(params: {
     threadId: string;
@@ -436,76 +624,103 @@ export default async function plugin(bb: BbPluginApi) {
     return info.changes > 0;
   }
 
-  async function getScannedEnvProfileDirs() {
+  async function getScannedEnvProfileDirs(): Promise<ScannedEnvProfileDirs> {
     const now = Date.now();
     if (envProfileDirsCache && envProfileDirsCache.expiresAtMs > now) {
       return envProfileDirsCache;
     }
-
-    const gemini = new Set<string>();
-    const claude = new Set<string>();
-    const codex = new Set<string>();
-    const pi = new Set<string>();
-    const omp = new Set<string>();
-
-    const collectVars = (
-      vars: ReadonlyArray<{ name: string; value: string | null }> | undefined,
-    ) => {
-      if (!vars) return;
-      for (const entry of vars) {
-        if (typeof entry.value !== "string" || !entry.value.trim()) continue;
-        const val = entry.value.trim();
-        if (entry.name === "BB_ANTIGRAVITY_GEMINI_DIR") gemini.add(val);
-        else if (entry.name === "CLAUDE_CONFIG_DIR") claude.add(val);
-        else if (entry.name === "CODEX_HOME") codex.add(val);
-        else if (entry.name === "PI_CODING_AGENT_DIR") pi.add(val);
-        else if (
-          (entry.name === "OMP_PROFILE" || entry.name === "PI_PROFILE") &&
-          val !== "default" &&
-          /^[A-Za-z0-9_-]+$/.test(val)
-        ) {
-          omp.add(`~/.omp/profiles/${val}/agent`);
-        }
-      }
-    };
-
-    try {
-      const sysEnv = await bb.sdk.system.machineEnvironment();
-      collectVars(sysEnv.variables);
-    } catch (err) {
-      bb.log.debug(
-        `Skipping system machineEnvironment scan: ${err instanceof Error ? err.message : String(err)}`,
-      );
+    if (envProfileDirsInflight) {
+      return envProfileDirsInflight;
     }
 
-    try {
-      const projects = await bb.sdk.projects.list({ includePersonal: true });
-      for (const proj of projects) {
-        try {
-          const projEnv = await bb.sdk.projects.machineEnvironment({ projectId: proj.id });
-          collectVars(projEnv.variables);
-          collectVars(projEnv.inheritedVariables);
-        } catch (err) {
-          bb.log.debug(
-            `Skipping project ${proj.id} machineEnvironment scan: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-      }
-    } catch (err) {
-      bb.log.debug(
-        `Skipping projects.list scan: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
+    const genAtStart = envProfileScanGen;
+    const scanPromise = (async (): Promise<ScannedEnvProfileDirs> => {
+      const gemini = new Set<string>();
+      const claude = new Set<string>();
+      const codex = new Set<string>();
+      const pi = new Set<string>();
+      const omp = new Set<string>();
 
-    envProfileDirsCache = {
-      gemini: Array.from(gemini),
-      claude: Array.from(claude),
-      codex: Array.from(codex),
-      pi: Array.from(pi),
-      omp: Array.from(omp),
-      expiresAtMs: now + CACHE_TTL_MS,
-    };
-    return envProfileDirsCache;
+      const collectVars = (
+        vars: ReadonlyArray<{ name: string; value: string | null }> | undefined,
+      ) => {
+        if (!vars) return;
+        for (const entry of vars) {
+          if (typeof entry.value !== "string" || !entry.value.trim()) continue;
+          const val = entry.value.trim();
+          if (entry.name === "BB_ANTIGRAVITY_GEMINI_DIR") gemini.add(val);
+          else if (entry.name === "CLAUDE_CONFIG_DIR") claude.add(val);
+          else if (entry.name === "CODEX_HOME") codex.add(val);
+          else if (entry.name === "PI_CODING_AGENT_DIR") pi.add(val);
+          else if (
+            (entry.name === "OMP_PROFILE" || entry.name === "PI_PROFILE") &&
+            val !== "default" &&
+            /^[A-Za-z0-9_-]+$/.test(val)
+          ) {
+            omp.add(`~/.omp/profiles/${val}/agent`);
+          }
+        }
+      };
+
+      const [sysRes, projectsRes] = await Promise.allSettled([
+        bb.sdk.system.machineEnvironment(),
+        bb.sdk.projects.list({ includePersonal: true }),
+      ]);
+
+      if (sysRes.status === "fulfilled") {
+        collectVars(sysRes.value.variables);
+      } else {
+        bb.log.debug(
+          `Skipping system machineEnvironment scan: ${sysRes.reason instanceof Error ? sysRes.reason.message : String(sysRes.reason)}`,
+        );
+      }
+
+      if (projectsRes.status === "fulfilled") {
+        const projEnvResults = await Promise.allSettled(
+          projectsRes.value.map((proj) =>
+            bb.sdk.projects.machineEnvironment({ projectId: proj.id }),
+          ),
+        );
+        for (let i = 0; i < projEnvResults.length; i++) {
+          const res = projEnvResults[i]!;
+          if (res.status === "fulfilled") {
+            collectVars(res.value.variables);
+            collectVars(res.value.inheritedVariables);
+          } else {
+            const projId = projectsRes.value[i]?.id ?? "unknown";
+            bb.log.debug(
+              `Skipping project ${projId} machineEnvironment scan: ${res.reason instanceof Error ? res.reason.message : String(res.reason)}`,
+            );
+          }
+        }
+      } else {
+        bb.log.debug(
+          `Skipping projects.list scan: ${projectsRes.reason instanceof Error ? projectsRes.reason.message : String(projectsRes.reason)}`,
+        );
+      }
+
+      const snapshot: ScannedEnvProfileDirs = {
+        gemini: Array.from(gemini),
+        claude: Array.from(claude),
+        codex: Array.from(codex),
+        pi: Array.from(pi),
+        omp: Array.from(omp),
+        expiresAtMs: Date.now() + CACHE_TTL_MS,
+      };
+      if (envProfileScanGen === genAtStart) {
+        envProfileDirsCache = snapshot;
+      }
+      return snapshot;
+    })();
+
+    envProfileDirsInflight = scanPromise;
+    try {
+      return await scanPromise;
+    } finally {
+      if (envProfileDirsInflight === scanPromise) {
+        envProfileDirsInflight = null;
+      }
+    }
   }
 
   async function resolveProfileDirsForHost(hostId: string): Promise<{
@@ -574,18 +789,18 @@ export default async function plugin(bb: BbPluginApi) {
   > {
     const hosts = await bb.sdk.hosts.list();
     const connected = hosts.filter((h) => h.status === "connected");
-    const results: Array<{ hostId: string; ok: boolean; error?: string; hookPath?: string }> = [];
-    for (const host of connected) {
-      try {
-        const res = await syncHooksForHost(host.id, enabled);
-        results.push({ hostId: host.id, ok: true, hookPath: res.hookPath });
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        bb.log.warn(`syncHooks failed on host ${host.id}: ${message}`);
-        results.push({ hostId: host.id, ok: false, error: message });
-      }
-    }
-    return results;
+    return Promise.all(
+      connected.map(async (host) => {
+        try {
+          const res = await syncHooksForHost(host.id, enabled);
+          return { hostId: host.id, ok: true, hookPath: res.hookPath };
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          bb.log.warn(`syncHooks failed on host ${host.id}: ${message}`);
+          return { hostId: host.id, ok: false, error: message };
+        }
+      }),
+    );
   }
 
   async function resolveEnvironmentInfo(
@@ -698,9 +913,11 @@ export default async function plugin(bb: BbPluginApi) {
       return { state, newEvents: [] };
     }
 
+    const startedFromZero = state.last_indexed_seq === 0;
     const cursor = Math.max(state.last_indexed_seq, allNew[allNew.length - 1]!.seq);
 
     indexThreadEvents(db, allNew, envInfo.path);
+    const { maxBoundarySeq } = indexBgTaskEvents(threadId, allNew);
 
     let rootProviderThreadId = state.root_provider_thread_id;
     let activeMemory = state.active_memory;
@@ -708,6 +925,8 @@ export default async function plugin(bb: BbPluginApi) {
     let brief = state.brief;
     let mechanicalFooter = state.mechanical_footer;
     let appliedAtClearSeq = state.applied_at_clear_seq;
+    let lastSessionBoundarySeq = Math.max(state.last_session_boundary_seq, maxBoundarySeq);
+    const bgBackfilled = startedFromZero ? 1 : state.bg_backfilled;
     let autoContinueChain = state.auto_continue_chain;
     let overflowRecovered = state.overflow_recovered_since_idle;
     let lastUsedTokens = state.last_used_tokens;
@@ -718,6 +937,10 @@ export default async function plugin(bb: BbPluginApi) {
     let turnStartedAtMs = state.turn_started_at_ms;
     let lastModel = state.last_model;
     let toolCallsSinceClear = state.tool_calls_since_clear;
+    let lastCheckpointError = state.last_checkpoint_error;
+    let draftPinned = state.draft_pinned;
+    let draftBrief = state.draft_brief;
+    let draftAtSeq = state.draft_at_seq;
 
     let sessionDirty = false;
     let discoveredNewProfileDir = false;
@@ -801,11 +1024,16 @@ export default async function plugin(bb: BbPluginApi) {
             brief = null;
             mechanicalFooter = null;
             appliedAtClearSeq = ev.seq;
+            lastSessionBoundarySeq = Math.max(lastSessionBoundarySeq, ev.seq);
             autoContinueChain = 0;
             overflowRecovered = 0;
             toolCallsSinceClear = 0;
             lastUsedTokens = 0;
             lastCachedTokens = 0;
+            lastCheckpointError = null;
+            draftPinned = null;
+            draftBrief = null;
+            draftAtSeq = null;
             sessionDirty = true;
           }
           break;
@@ -886,6 +1114,8 @@ export default async function plugin(bb: BbPluginApi) {
            brief = ?,
            mechanical_footer = ?,
            applied_at_clear_seq = ?,
+           last_session_boundary_seq = ?,
+           bg_backfilled = ?,
            auto_continue_chain = ?,
            overflow_recovered_since_idle = ?,
            last_indexed_seq = ?,
@@ -897,6 +1127,10 @@ export default async function plugin(bb: BbPluginApi) {
            turn_started_at_ms = ?,
            last_model = ?,
            tool_calls_since_clear = ?,
+           last_checkpoint_error = ?,
+           draft_pinned = ?,
+           draft_brief = ?,
+           draft_at_seq = ?,
            updated_at_ms = ?
        WHERE thread_id = ?`,
     ).run(
@@ -906,6 +1140,8 @@ export default async function plugin(bb: BbPluginApi) {
       brief,
       mechanicalFooter,
       appliedAtClearSeq,
+      lastSessionBoundarySeq,
+      bgBackfilled,
       autoContinueChain,
       overflowRecovered,
       cursor,
@@ -917,6 +1153,10 @@ export default async function plugin(bb: BbPluginApi) {
       turnStartedAtMs,
       lastModel,
       toolCallsSinceClear,
+      lastCheckpointError,
+      draftPinned,
+      draftBrief,
+      draftAtSeq,
       now,
       threadId,
     );
@@ -947,7 +1187,85 @@ export default async function plugin(bb: BbPluginApi) {
     return newest ? newest.seq : fallbackSeq;
   }
 
-  function buildOverflowRecoveryBrief(threadId: string, state: ThreadStateRow): string {
+  async function classifyActiveBackgroundTasks(
+    threadId: string,
+    initialState: ThreadStateRow,
+  ): Promise<{
+    liveSubagents: Array<{ itemId: string; description: string; taskType: string }>;
+    carriedCommands: CarriedBackgroundCommand[];
+  }> {
+    const bg = await bb.sdk.threads.experimental_backgroundTasks.list({ threadId });
+    const rawActive = bg.backgroundTasks.filter(
+      (t) => t.taskStatus === "running" || t.taskStatus === "pending",
+    );
+    if (rawActive.length === 0) {
+      return { liveSubagents: [], carriedCommands: [] };
+    }
+
+    let state = initialState;
+    if (state.bg_backfilled === 0) {
+      const fullHistory = await listThreadEventsAfter(bb, threadId, 0);
+      const { maxBoundarySeq } = indexBgTaskEvents(threadId, fullHistory);
+      db.prepare(
+        `UPDATE thread_state
+         SET bg_backfilled = 1,
+             last_session_boundary_seq = MAX(last_session_boundary_seq, ?),
+             updated_at_ms = ?
+         WHERE thread_id = ?`,
+      ).run(maxBoundarySeq, Date.now(), threadId);
+      state = getThreadState(db, threadId) ?? state;
+    }
+
+    const sessionFloorSeq = Math.max(
+      state.applied_at_clear_seq,
+      state.last_session_boundary_seq,
+    );
+    const getBgStmt = db.prepare(
+      `SELECT * FROM bg_tasks WHERE thread_id = ? AND item_id = ?`,
+    );
+
+    const liveSubagents: Array<{ itemId: string; description: string; taskType: string }> = [];
+    const carriedCommands: CarriedBackgroundCommand[] = [];
+
+    for (const task of rawActive) {
+      const meta = getBgStmt.get(threadId, task.itemId) as BgTaskRow | undefined;
+      if (meta && meta.opened_seq > 0 && meta.opened_seq < sessionFloorSeq) {
+        // Stale pre-reload / pre-clear timeline artifact; ignore completely.
+        continue;
+      }
+      if (isBackgroundAgentTaskType(task.taskType)) {
+        liveSubagents.push({
+          itemId: task.itemId,
+          description: task.description,
+          taskType: task.taskType,
+        });
+      } else {
+        carriedCommands.push({
+          description: task.description,
+          command: meta?.command ?? null,
+          outputFile: meta?.output_file ?? null,
+        });
+      }
+    }
+
+    return { liveSubagents, carriedCommands };
+  }
+
+  function buildRecoveryBrief(
+    threadId: string,
+    state: ThreadStateRow,
+    isActualOverflow: boolean,
+  ): { pinned: string | null; brief: string } {
+    const hasFreshDraft = Boolean(
+      state.draft_brief && (state.draft_at_seq ?? 0) > state.applied_at_clear_seq,
+    );
+    const nextPinned =
+      hasFreshDraft && state.draft_pinned !== null ? state.draft_pinned : state.pinned;
+
+    if (hasFreshDraft && !isActualOverflow && state.draft_brief) {
+      return { pinned: nextPinned, brief: state.draft_brief };
+    }
+
     const recentUser = db
       .prepare(
         `SELECT seq, body FROM recall_entries
@@ -965,9 +1283,13 @@ export default async function plugin(bb: BbPluginApi) {
       .all(threadId) as Array<{ seq: number; title: string }>;
 
     const parts: string[] = [
-      "Recovered automatically after `context-window-exceeded`.",
+      isActualOverflow
+        ? "Recovered automatically after `context-window-exceeded`."
+        : "Manual recovery checkpoint (`--recover`).",
     ];
-    if (state.brief) {
+    if (hasFreshDraft && state.draft_brief) {
+      parts.push(`Saved draft brief before overflow:\n${state.draft_brief.slice(0, 4_000)}`);
+    } else if (state.brief) {
       parts.push(`Prior active brief (CP #${state.checkpoint_count}):\n${state.brief.slice(0, 4_000)}`);
     }
     if (recentUser.length > 0) {
@@ -978,10 +1300,12 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (recentTools.length > 0) {
       const toolLines = recentTools.reverse().map((r) => `- #${r.seq}: ${r.title}`);
-      parts.push(`Recent actions before overflow:\n${toolLines.join("\n")}`);
+      parts.push(
+        `${isActualOverflow ? "Recent actions before overflow" : "Recent actions"}:\n${toolLines.join("\n")}`,
+      );
     }
     parts.push("Use `freehand_recall` to inspect any earlier output or diff verbatim.");
-    return parts.join("\n\n");
+    return { pinned: nextPinned, brief: parts.join("\n\n") };
   }
 
   function isWarmCheckpointBlocks(
@@ -1070,7 +1394,17 @@ export default async function plugin(bb: BbPluginApi) {
     const stagedAtSeq = state.last_indexed_seq;
     const nextCpNumber = state.checkpoint_count + 1;
 
-    const recoveryBrief = buildOverflowRecoveryBrief(threadId, state);
+    const isActualOverflow =
+      failedRequestId !== null || state.last_error_category === "context-window-exceeded";
+    const { liveSubagents, carriedCommands } = await classifyActiveBackgroundTasks(
+      threadId,
+      state,
+    );
+    const { pinned: recoveryPinned, brief: recoveryBrief } = buildRecoveryBrief(
+      threadId,
+      state,
+      isActualOverflow,
+    );
     const footer = compileMechanicalFooter({
       db,
       threadId,
@@ -1078,6 +1412,8 @@ export default async function plugin(bb: BbPluginApi) {
       idleSeq: stagedAtSeq,
       checkpointCount: nextCpNumber,
       willAutoContinue: true,
+      carriedBackgroundCommands: carriedCommands,
+      abortedSubagents: liveSubagents.map((t) => t.description),
     });
 
     const remainingQueued = await cancelQueuedWarmCheckpoints(threadId);
@@ -1099,7 +1435,7 @@ export default async function plugin(bb: BbPluginApi) {
         stagedAtSeq,
         clearSeq,
         tokensBefore,
-        state.pinned,
+        recoveryPinned,
         recoveryBrief,
         footer,
       );
@@ -1107,18 +1443,25 @@ export default async function plugin(bb: BbPluginApi) {
       db.prepare(
         `UPDATE thread_state
          SET active_memory = 1,
+             pinned = ?,
              brief = ?,
              mechanical_footer = ?,
              checkpoint_count = ?,
              applied_at_clear_seq = ?,
+             last_session_boundary_seq = MAX(last_session_boundary_seq, ?),
              last_indexed_seq = MAX(last_indexed_seq, ?),
              warm_checkpoint_requested = 0,
              pending_checkpoint = 0,
+             staged_force = 0,
              staged_pinned = NULL,
              staged_brief = NULL,
              staged_next_step = NULL,
              staged_paused_next_step = NULL,
              staged_at_seq = NULL,
+             draft_pinned = NULL,
+             draft_brief = NULL,
+             draft_at_seq = NULL,
+             last_checkpoint_error = NULL,
              tool_calls_since_clear = 0,
              last_used_tokens = 0,
              last_cached_tokens = 0,
@@ -1126,9 +1469,11 @@ export default async function plugin(bb: BbPluginApi) {
              updated_at_ms = ?
          WHERE thread_id = ?`,
       ).run(
+        recoveryPinned,
         recoveryBrief,
         footer,
         nextCpNumber,
+        clearSeq,
         clearSeq,
         clearSeq,
         now,
@@ -1255,6 +1600,7 @@ export default async function plugin(bb: BbPluginApi) {
       effectiveCeilingTokens: effectiveCeiling,
       providerId: state?.provider_id ?? null,
       canRecoverOverflow,
+      lastCheckpointError: state?.last_checkpoint_error ?? null,
       checkpoints: listCheckpoints(db, threadId),
     };
   }
@@ -1369,7 +1715,18 @@ export default async function plugin(bb: BbPluginApi) {
 
       if (sendRes.delivery === "sent") {
         db.prepare(
-          `UPDATE thread_state SET warm_checkpoint_requested = 1, updated_at_ms = ? WHERE thread_id = ?`,
+          `UPDATE thread_state
+           SET warm_checkpoint_requested = 1,
+               last_checkpoint_error = NULL,
+               updated_at_ms = ?
+           WHERE thread_id = ?`,
+        ).run(Date.now(), threadId);
+      } else {
+        db.prepare(
+          `UPDATE thread_state
+           SET last_checkpoint_error = NULL,
+               updated_at_ms = ?
+           WHERE thread_id = ?`,
         ).run(Date.now(), threadId);
       }
 
@@ -1400,11 +1757,16 @@ export default async function plugin(bb: BbPluginApi) {
            mechanical_footer = NULL,
            warm_checkpoint_requested = 0,
            pending_checkpoint = 0,
+           staged_force = 0,
            staged_pinned = NULL,
            staged_brief = NULL,
            staged_next_step = NULL,
            staged_paused_next_step = NULL,
            staged_at_seq = NULL,
+           draft_pinned = NULL,
+           draft_brief = NULL,
+           draft_at_seq = NULL,
+           last_checkpoint_error = NULL,
            updated_at_ms = ?
        WHERE thread_id = ?`,
     ).run(Date.now(), threadId);
@@ -1446,16 +1808,28 @@ export default async function plugin(bb: BbPluginApi) {
         ensureThreadStateRow({ threadId, projectId });
         const { state } = await syncThreadEvents(threadId);
 
-        const bg = await bb.sdk.threads.experimental_backgroundTasks.list({ threadId });
-        const activeBg = bg.backgroundTasks.filter(
-          (t) => t.taskStatus === "running" || t.taskStatus === "pending",
-        );
-        if (activeBg.length > 0) {
+        const stagedPinned = args.pinned !== undefined ? args.pinned : state.pinned;
+        const stagedAtSeq = state.last_indexed_seq;
+        const draftAtSeq = Math.max(state.applied_at_clear_seq + 1, stagedAtSeq);
+
+        const { liveSubagents } = await classifyActiveBackgroundTasks(threadId, state);
+        if (liveSubagents.length > 0 && !args.force) {
+          const errText = `Cannot checkpoint while ${liveSubagents.length} background subagent(s) are active (${liveSubagents.map((t) => t.description).join(", ")}). Wait for them to finish first, or pass force: true to abort them and checkpoint now.`;
+          db.prepare(
+            `UPDATE thread_state
+             SET draft_pinned = ?,
+                 draft_brief = ?,
+                 draft_at_seq = ?,
+                 last_checkpoint_error = ?,
+                 updated_at_ms = ?
+             WHERE thread_id = ?`,
+          ).run(stagedPinned, args.brief, draftAtSeq, errText, Date.now(), threadId);
+          bb.rpc.experimental_invalidate([`freehand:thread:${threadId}`]);
           return {
             content: [
               {
                 type: "text",
-                text: `Cannot checkpoint while ${activeBg.length} background task(s) are active (${activeBg.map((t) => t.description).join(", ")}). Wait for them to finish first.`,
+                text: errText,
               },
             ],
             isError: true,
@@ -1469,11 +1843,22 @@ export default async function plugin(bb: BbPluginApi) {
           state.last_used_tokens < MIN_AUTO_CONTINUE_TOKENS &&
           state.tool_calls_since_clear < MIN_AUTO_CONTINUE_TOOL_CALLS
         ) {
+          const errText = `Auto-continue checkpoint refused: accrue at least ${MIN_AUTO_CONTINUE_TOKENS} tokens or ${MIN_AUTO_CONTINUE_TOOL_CALLS} tool calls since the last clear before passing next_step (current: ${state.last_used_tokens} tokens, ${state.tool_calls_since_clear} tool calls). Omit next_step to yield to the user.`;
+          db.prepare(
+            `UPDATE thread_state
+             SET draft_pinned = ?,
+                 draft_brief = ?,
+                 draft_at_seq = ?,
+                 last_checkpoint_error = ?,
+                 updated_at_ms = ?
+             WHERE thread_id = ?`,
+          ).run(stagedPinned, args.brief, draftAtSeq, errText, Date.now(), threadId);
+          bb.rpc.experimental_invalidate([`freehand:thread:${threadId}`]);
           return {
             content: [
               {
                 type: "text",
-                text: `Auto-continue checkpoint refused: accrue at least ${MIN_AUTO_CONTINUE_TOKENS} tokens or ${MIN_AUTO_CONTINUE_TOOL_CALLS} tool calls since the last clear before passing next_step (current: ${state.last_used_tokens} tokens, ${state.tool_calls_since_clear} tool calls). Omit next_step to yield to the user.`,
+                text: errText,
               },
             ],
             isError: true,
@@ -1484,27 +1869,34 @@ export default async function plugin(bb: BbPluginApi) {
           requestedNextStep !== null &&
           state.auto_continue_chain >= currentSettings.maxAutoCheckpoints;
 
-        const stagedPinned = args.pinned !== undefined ? args.pinned : state.pinned;
         const stagedNextStep = hopCapped ? null : requestedNextStep;
         const stagedPausedNextStep = hopCapped ? requestedNextStep : null;
-        const stagedAtSeq = state.last_indexed_seq;
 
         db.prepare(
           `UPDATE thread_state
            SET pending_checkpoint = 1,
+               staged_force = ?,
                staged_pinned = ?,
                staged_brief = ?,
                staged_next_step = ?,
                staged_paused_next_step = ?,
                staged_at_seq = ?,
+               draft_pinned = ?,
+               draft_brief = ?,
+               draft_at_seq = ?,
+               last_checkpoint_error = NULL,
                updated_at_ms = ?
            WHERE thread_id = ?`,
         ).run(
+          args.force ? 1 : 0,
           stagedPinned,
           args.brief,
           stagedNextStep,
           stagedPausedNextStep,
           stagedAtSeq,
+          stagedPinned,
+          args.brief,
+          draftAtSeq,
           Date.now(),
           threadId,
         );
@@ -1725,9 +2117,16 @@ export default async function plugin(bb: BbPluginApi) {
       const state = getThreadState(db, thread.id) ?? syncedState;
       if (state.pending_checkpoint !== 1 || !state.staged_brief) {
         if (state.warm_checkpoint_requested === 1) {
+          const fallbackErr =
+            state.last_checkpoint_error ??
+            "Warm checkpoint turn finished without calling freehand_checkpoint.";
           db.prepare(
-            `UPDATE thread_state SET warm_checkpoint_requested = 0, updated_at_ms = ? WHERE thread_id = ?`,
-          ).run(Date.now(), thread.id);
+            `UPDATE thread_state
+             SET warm_checkpoint_requested = 0,
+                 last_checkpoint_error = ?,
+                 updated_at_ms = ?
+             WHERE thread_id = ?`,
+          ).run(fallbackErr, Date.now(), thread.id);
         }
         bb.rpc.experimental_invalidate([`freehand:thread:${thread.id}`]);
         return;
@@ -1747,15 +2146,19 @@ export default async function plugin(bb: BbPluginApi) {
         (ev) => ev.type === "system/thread/interrupted",
       );
 
-      const bg = await bb.sdk.threads.experimental_backgroundTasks.list({
-        threadId: thread.id,
-      });
-      const hasActiveBg = bg.backgroundTasks.some(
-        (t) => t.taskStatus === "running" || t.taskStatus === "pending",
+      const { liveSubagents, carriedCommands } = await classifyActiveBackgroundTasks(
+        thread.id,
+        state,
       );
+      const hasBlockingSubagents = state.staged_force !== 1 && liveSubagents.length > 0;
 
-      if (hasPostStageSteer || hasPostStageInterrupt || hasActiveBg) {
-        clearStagedCheckpoint(db, thread.id);
+      if (hasPostStageSteer || hasPostStageInterrupt || hasBlockingSubagents) {
+        const abortReason = hasPostStageInterrupt
+          ? "Staged checkpoint cancelled because the turn was interrupted."
+          : hasPostStageSteer
+            ? "Staged checkpoint skipped because a follow-up message arrived before turn end."
+            : `Staged checkpoint skipped because ${liveSubagents.length} background subagent(s) were still active (${liveSubagents.map((t) => t.description).join(", ")}).`;
+        clearStagedCheckpoint(db, thread.id, abortReason);
         await bb.experimental_hooks.recheck("message.dispatch");
         bb.rpc.experimental_invalidate([`freehand:thread:${thread.id}`]);
         return;
@@ -1774,7 +2177,20 @@ export default async function plugin(bb: BbPluginApi) {
 
       const remainingQueued = await cancelQueuedWarmCheckpoints(thread.id);
 
-      await bb.sdk.threads.clearContext({ threadId: thread.id });
+      try {
+        await bb.sdk.threads.clearContext({ threadId: thread.id });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        bb.log.warn(`clearContext failed on thread.idle for ${thread.id}: ${msg}`);
+        clearStagedCheckpoint(
+          db,
+          thread.id,
+          `Failed to clear session context: ${msg}`,
+        );
+        await bb.experimental_hooks.recheck("message.dispatch");
+        bb.rpc.experimental_invalidate([`freehand:thread:${thread.id}`]);
+        return;
+      }
       const clearSeq = await findLatestClearSeq(thread.id, idleSeq);
 
       const hasQueued = remainingQueued.length > 0;
@@ -1798,6 +2214,9 @@ export default async function plugin(bb: BbPluginApi) {
         lastAssistantText,
         lastAssistantSeq: lastAssistantRow?.seq ?? null,
         pausedNextStep,
+        carriedBackgroundCommands: carriedCommands,
+        abortedSubagents:
+          state.staged_force === 1 ? liveSubagents.map((t) => t.description) : [],
       });
 
       const now = Date.now();
@@ -1836,15 +2255,21 @@ export default async function plugin(bb: BbPluginApi) {
                mechanical_footer = ?,
                checkpoint_count = ?,
                applied_at_clear_seq = ?,
+               last_session_boundary_seq = MAX(last_session_boundary_seq, ?),
                last_indexed_seq = MAX(last_indexed_seq, ?),
                auto_continue_chain = ?,
                warm_checkpoint_requested = 0,
                pending_checkpoint = 0,
+               staged_force = 0,
                staged_pinned = NULL,
                staged_brief = NULL,
                staged_next_step = NULL,
                staged_paused_next_step = NULL,
                staged_at_seq = NULL,
+               draft_pinned = NULL,
+               draft_brief = NULL,
+               draft_at_seq = NULL,
+               last_checkpoint_error = NULL,
                tool_calls_since_clear = 0,
                last_used_tokens = 0,
                last_cached_tokens = 0,
@@ -1855,6 +2280,7 @@ export default async function plugin(bb: BbPluginApi) {
           state.staged_brief,
           footer,
           nextCpNumber,
+          clearSeq,
           clearSeq,
           clearSeq,
           nextAutoChain,
@@ -1904,7 +2330,11 @@ export default async function plugin(bb: BbPluginApi) {
         await withThreadLock(event.thread.id, async () => {
           const state = getThreadState(db, event.thread.id);
           if (!state || state.pending_checkpoint !== 1) return;
-          clearStagedCheckpoint(db, event.thread.id);
+          clearStagedCheckpoint(
+            db,
+            event.thread.id,
+            `Staged checkpoint dropped because the turn ${event.outcome}.`,
+          );
           await bb.experimental_hooks.recheck("message.dispatch");
           bb.rpc.experimental_invalidate([`freehand:thread:${event.thread.id}`]);
         });
@@ -1960,6 +2390,7 @@ export default async function plugin(bb: BbPluginApi) {
     await withThreadLock(thread.id, async () => {
       const state = getThreadState(db, thread.id);
       const deleteTx = db.transaction(() => {
+        db.prepare(`DELETE FROM bg_tasks WHERE thread_id = ?`).run(thread.id);
         db.prepare(`DELETE FROM recall_entries WHERE thread_id = ?`).run(thread.id);
         db.prepare(`DELETE FROM checkpoints WHERE thread_id = ?`).run(thread.id);
         db.prepare(`DELETE FROM thread_state WHERE thread_id = ?`).run(thread.id);
@@ -2044,10 +2475,9 @@ export default async function plugin(bb: BbPluginApi) {
             },
           },
           async run(input, ctx) {
-            await refreshBlackholeState();
             const threadId = input.positionals.thread ?? ctx.threadId;
 
-            const hostHooks: Array<{
+            type HostHookStatusRow = {
               hostId: string;
               name: string;
               hookFileExists: boolean;
@@ -2056,43 +2486,57 @@ export default async function plugin(bb: BbPluginApi) {
               codexInstalled: boolean;
               piInstalled: boolean;
               ompInstalled: boolean;
-            }> = [];
+            };
 
-            try {
-              const hosts = await bb.sdk.hosts.list();
-              for (const host of hosts.filter((h) => h.status === "connected")) {
-                try {
-                  const dirs = await resolveProfileDirsForHost(host.id);
-                  const st = await hostClient.call("getHooksStatus", dirs, {
-                    hostId: host.id,
-                  });
-                  hostHooks.push({
-                    hostId: host.id,
-                    name: host.name,
-                    hookFileExists: st.hookFileExists,
-                    agyInstalled: st.agyInstalled,
-                    claudeInstalled: st.claudeInstalled,
-                    codexInstalled: st.codexInstalled,
-                    piInstalled: st.piInstalled,
-                    ompInstalled: st.ompInstalled,
-                  });
-                } catch (err) {
-                  bb.log.debug(
-                    `Skipping hooks status for host ${host.id}: ${err instanceof Error ? err.message : String(err)}`,
-                  );
-                }
+            const collectHostHooks = async (): Promise<HostHookStatusRow[]> => {
+              try {
+                const hosts = await bb.sdk.hosts.list();
+                const connected = hosts.filter((h) => h.status === "connected");
+                const rows = await Promise.all(
+                  connected.map(async (host): Promise<HostHookStatusRow | null> => {
+                    try {
+                      const dirs = await resolveProfileDirsForHost(host.id);
+                      const st = await hostClient.call("getHooksStatus", dirs, {
+                        hostId: host.id,
+                      });
+                      return {
+                        hostId: host.id,
+                        name: host.name,
+                        hookFileExists: st.hookFileExists,
+                        agyInstalled: st.agyInstalled,
+                        claudeInstalled: st.claudeInstalled,
+                        codexInstalled: st.codexInstalled,
+                        piInstalled: st.piInstalled,
+                        ompInstalled: st.ompInstalled,
+                      };
+                    } catch (err) {
+                      bb.log.debug(
+                        `Skipping hooks status for host ${host.id}: ${err instanceof Error ? err.message : String(err)}`,
+                      );
+                      return null;
+                    }
+                  }),
+                );
+                return rows.filter((r): r is HostHookStatusRow => r !== null);
+              } catch (err) {
+                bb.log.debug(
+                  `hosts.list unavailable during status check: ${err instanceof Error ? err.message : String(err)}`,
+                );
+                return [];
               }
-            } catch (err) {
-              bb.log.debug(
-                `hosts.list unavailable during status check: ${err instanceof Error ? err.message : String(err)}`,
-              );
-            }
+            };
 
-            let threadState: ThreadInspectorState | null = null;
-            if (threadId) {
+            const collectThreadState = async (): Promise<ThreadInspectorState | null> => {
+              if (!threadId) return null;
               await withThreadLock(threadId, () => syncThreadEvents(threadId));
-              threadState = await buildThreadInspectorState(threadId);
-            }
+              return buildThreadInspectorState(threadId);
+            };
+
+            const [, hostHooks, threadState] = await Promise.all([
+              refreshBlackholeState(),
+              collectHostHooks(),
+              collectThreadState(),
+            ]);
 
             if (input.options.json) {
               return {
@@ -2142,6 +2586,9 @@ export default async function plugin(bb: BbPluginApi) {
               lines.push(
                 `Working memory: CP #${threadState.checkpointCount} (${threadState.activeMemory ? "active" : "none"}${threadState.pendingCheckpoint ? ", checkpoint staged" : threadState.queuedWarmCheckpoint ? ", checkpoint queued" : ""})`,
               );
+              if (threadState.lastCheckpointError) {
+                lines.push(`Last checkpoint note: ${threadState.lastCheckpointError}`);
+              }
             } else {
               lines.push("Thread: none (pass a thread ID or run inside a thread)");
             }
@@ -2341,7 +2788,9 @@ export default async function plugin(bb: BbPluginApi) {
         const unsubSystem = bb.sdk.subscribe({
           event: "system:changed",
           callback: (ev) => {
+            envProfileScanGen += 1;
             envProfileDirsCache = null;
+            envProfileDirsInflight = null;
             if (ev.changes.includes("plugins-changed")) {
               void refreshBlackholeState();
             }
@@ -2352,7 +2801,9 @@ export default async function plugin(bb: BbPluginApi) {
         const unsubProject = bb.sdk.subscribe({
           event: "project:changed",
           callback: () => {
+            envProfileScanGen += 1;
             envProfileDirsCache = null;
+            envProfileDirsInflight = null;
           },
         });
         sdkUnsubscribers.push(unsubProject);
