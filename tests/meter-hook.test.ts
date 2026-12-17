@@ -144,22 +144,145 @@ describe("meter-hook.mjs subprocess execution", () => {
     expect(line1).toContain("512k auto-compact (32%, 1.05M max)");
     expect(line1).toContain("CP #1");
 
-    // invocationNum=2 with no new spike stays silent
-    const out2 = runHook(hookPath, {
-      conversationId: "agy_conv_1",
-      transcriptPath,
-      invocationNum: 2,
-    });
-    expect(out2).toEqual({});
+    // invocationNum=2..5 with no new spike stay silent (interval=5 steps after step 1)
+    for (const inv of [2, 3, 4, 5]) {
+      expect(
+        runHook(hookPath, {
+          conversationId: "agy_conv_1",
+          transcriptPath,
+          invocationNum: inv,
+        }),
+      ).toEqual({});
+    }
 
-    // invocationNum=5 hits cadence interval and emits
-    const out5 = runHook(hookPath, {
+    // invocationNum=6 hits cadence interval (5 steps since step 1) and emits
+    const out6 = runHook(hookPath, {
       conversationId: "agy_conv_1",
       transcriptPath,
-      invocationNum: 5,
+      invocationNum: 6,
     });
-    const steps5 = out5.injectSteps as Array<{ systemMessage: { systemMessage: string } }>;
-    expect(steps5[0]!.systemMessage.systemMessage).toContain("[meter] step 5");
+    const steps6 = out6.injectSteps as Array<{ systemMessage: { systemMessage: string } }>;
+    expect(steps6[0]!.systemMessage.systemMessage).toContain("[meter] step 6");
+  });
+
+  it("tracks agy cadence across short multi-turn conversations and emits high-context checkpoint cues", () => {
+    // Turn 1 invocationNum=0 with 0 tokens stays silent.
+    writeSession("agy_multi", {
+      providerId: "antigravity-plus",
+      modelContextWindow: 1_048_576,
+      effectiveCeilingTokens: 512_000,
+      usedTokens: 0,
+      cachedInputTokens: 0,
+      checkpointCount: 0,
+      meterStepInterval: 3,
+    });
+    expect(
+      runHook(hookPath, { conversationId: "agy_multi", invocationNum: 0 }),
+    ).toEqual({});
+
+    // Turn 1 step 1 accrues 100k tokens -> initial 20k spike emits step 1 (below 65% -> no cue).
+    writeSession("agy_multi", {
+      providerId: "antigravity-plus",
+      modelContextWindow: 1_048_576,
+      effectiveCeilingTokens: 512_000,
+      usedTokens: 100_000,
+      cachedInputTokens: 80_000,
+      checkpointCount: 0,
+      meterStepInterval: 3,
+    });
+    const t1 = runHook(hookPath, { conversationId: "agy_multi", invocationNum: 1 });
+    const t1Line = (t1.injectSteps as Array<{ systemMessage: { systemMessage: string } }>)[0]!
+      .systemMessage.systemMessage;
+    expect(t1Line).toContain("[meter] step 1");
+    expect(t1Line).not.toContain("freehand_checkpoint");
+
+    // Turn 1 step 2 -> stepsSinceEmit=1 (silent)
+    expect(runHook(hookPath, { conversationId: "agy_multi", invocationNum: 2 })).toEqual({});
+
+    // Turn 2 starts fresh at invocationNum=0 -> stepsSinceEmit=2 (silent)
+    expect(runHook(hookPath, { conversationId: "agy_multi", invocationNum: 0 })).toEqual({});
+
+    // Turn 2 step 1 -> stepsSinceEmit=3 hits interval across turn boundary -> emits step 4!
+    const t2 = runHook(hookPath, { conversationId: "agy_multi", invocationNum: 1 });
+    const t2Line = (t2.injectSteps as Array<{ systemMessage: { systemMessage: string } }>)[0]!
+      .systemMessage.systemMessage;
+    expect(t2Line).toContain("[meter] step 4");
+
+    // Crossing 65% ceiling emits soft checkpoint cue even with <20k delta and <interval steps.
+    writeSession("agy_multi", {
+      providerId: "antigravity-plus",
+      modelContextWindow: 1_048_576,
+      effectiveCeilingTokens: 512_000,
+      usedTokens: 325_000, // 63%
+      cachedInputTokens: 300_000,
+      checkpointCount: 0,
+      meterStepInterval: 5,
+    });
+    // Jump from 100k -> 325k triggers 20k spike (63% -> still no cue).
+    const pre65 = runHook(hookPath, { conversationId: "agy_multi", invocationNum: 2 });
+    const pre65Line = (pre65.injectSteps as Array<{ systemMessage: { systemMessage: string } }>)[0]!
+      .systemMessage.systemMessage;
+    expect(pre65Line).toContain("(63%, 1.05M max)");
+    expect(pre65Line).not.toContain("freehand_checkpoint");
+
+    // Small +10k step crosses 65% (335k / 512k = 65%) -> immediate cue band transition emit!
+    writeSession("agy_multi", {
+      providerId: "antigravity-plus",
+      modelContextWindow: 1_048_576,
+      effectiveCeilingTokens: 512_000,
+      usedTokens: 335_000,
+      cachedInputTokens: 310_000,
+      checkpointCount: 0,
+      meterStepInterval: 5,
+    });
+    const at65 = runHook(hookPath, { conversationId: "agy_multi", invocationNum: 3 });
+    const at65Line = (at65.injectSteps as Array<{ systemMessage: { systemMessage: string } }>)[0]!
+      .systemMessage.systemMessage;
+    expect(at65Line).toContain("call freehand_checkpoint at next clean boundary");
+
+    // Another small +10k step at 67% stays in band 1 -> silent until cadence/spike/80%.
+    writeSession("agy_multi", {
+      providerId: "antigravity-plus",
+      modelContextWindow: 1_048_576,
+      effectiveCeilingTokens: 512_000,
+      usedTokens: 345_000,
+      cachedInputTokens: 320_000,
+      checkpointCount: 0,
+      meterStepInterval: 5,
+    });
+    expect(runHook(hookPath, { conversationId: "agy_multi", invocationNum: 4 })).toEqual({});
+
+    // Crossing 80% (415k / 512k = 81%) emits urgent checkpoint cue.
+    writeSession("agy_multi", {
+      providerId: "antigravity-plus",
+      modelContextWindow: 1_048_576,
+      effectiveCeilingTokens: 512_000,
+      usedTokens: 415_000,
+      cachedInputTokens: 390_000,
+      checkpointCount: 0,
+      meterStepInterval: 5,
+    });
+    const at81 = runHook(hookPath, { conversationId: "agy_multi", invocationNum: 5 });
+    const at81Line = (at81.injectSteps as Array<{ systemMessage: { systemMessage: string } }>)[0]!
+      .systemMessage.systemMessage;
+    expect(at81Line).toContain("nearing auto-compact — call freehand_checkpoint before new work");
+
+    // Side chats / small models / unattached sessions (canCheckpoint: false) omit the cue even at 85%.
+    writeSession("agy_readonly", {
+      providerId: "antigravity-plus",
+      modelContextWindow: 1_048_576,
+      effectiveCeilingTokens: 512_000,
+      usedTokens: 435_000,
+      cachedInputTokens: 400_000,
+      checkpointCount: 0,
+      meterStepInterval: 1,
+      canCheckpoint: false,
+    });
+    const roOut = runHook(hookPath, { conversationId: "agy_readonly", invocationNum: 1 });
+    const roLine = (roOut.injectSteps as Array<{ systemMessage: { systemMessage: string } }>)[0]!
+      .systemMessage.systemMessage;
+    expect(roLine).toContain("(85%, 1.05M max)");
+    expect(roLine).not.toContain("freehand_checkpoint");
   });
 
   it("handles claude-code PostToolUse with deterministic parallel-batch deduplication", () => {
@@ -798,6 +921,37 @@ process.stdout.write(
         cachedInputTokens: 90_000,
         checkpointCount: 0,
         elapsedMs: 126_000,
+        canCheckpoint: true,
+      },
+      {
+        key: "parity_soft_cue",
+        usedTokens: 348_000,
+        effectiveCeilingTokens: 512_000,
+        modelContextWindow: 1_048_576,
+        cachedInputTokens: 320_000,
+        checkpointCount: 1,
+        elapsedMs: 65_000,
+        canCheckpoint: true,
+      },
+      {
+        key: "parity_urgent_cue",
+        usedTokens: 420_000,
+        effectiveCeilingTokens: 512_000,
+        modelContextWindow: 1_048_576,
+        cachedInputTokens: 400_000,
+        checkpointCount: 1,
+        elapsedMs: 90_000,
+        canCheckpoint: true,
+      },
+      {
+        key: "parity_readonly_high",
+        usedTokens: 420_000,
+        effectiveCeilingTokens: 512_000,
+        modelContextWindow: 1_048_576,
+        cachedInputTokens: 400_000,
+        checkpointCount: 1,
+        elapsedMs: 90_000,
+        canCheckpoint: false,
       },
     ];
 
@@ -808,6 +962,7 @@ process.stdout.write(
 
     for (const c of cases) {
       const turnStartedAtMs = c.elapsedMs > 0 ? Date.now() - c.elapsedMs : 0;
+      const canCheckpoint = "canCheckpoint" in c ? c.canCheckpoint : true;
       writeSession(c.key, {
         providerId: "antigravity-plus",
         usedTokens: c.usedTokens,
@@ -817,6 +972,7 @@ process.stdout.write(
         checkpointCount: c.checkpointCount,
         turnStartedAtMs,
         meterStepInterval: 1,
+        canCheckpoint,
       });
 
       const hookOut = runHook(hookPath, {
@@ -835,6 +991,7 @@ process.stdout.write(
         cachedInputTokens: c.cachedInputTokens,
         checkpointCount: c.checkpointCount,
         elapsedMs: c.elapsedMs,
+        canCheckpoint,
       });
       expect(hookLine).toBe(expected);
 
@@ -849,6 +1006,7 @@ process.stdout.write(
         checkpointCount: c.checkpointCount,
         turnStartedAtMs,
         meterStepInterval: 1,
+        canCheckpoint,
       });
 
       driverLines.push(`{
@@ -883,6 +1041,7 @@ process.stdout.write(
     const piResults = JSON.parse(proc.stdout) as Record<string, string | null>;
 
     for (const c of cases) {
+      const canCheckpoint = "canCheckpoint" in c ? c.canCheckpoint : true;
       const expected = formatMeterLine({
         step: 1,
         usedTokens: c.usedTokens,
@@ -891,6 +1050,7 @@ process.stdout.write(
         cachedInputTokens: c.cachedInputTokens,
         checkpointCount: c.checkpointCount,
         elapsedMs: c.elapsedMs,
+        canCheckpoint,
       });
       expect(piResults[c.key]).toBe(expected);
     }

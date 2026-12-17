@@ -56,6 +56,8 @@ function formatStatusDetails(state: ThreadInspectorState): string {
     parts.push("Checkpoint staged");
   } else if (state.queuedWarmCheckpoint) {
     parts.push("Checkpoint queued");
+  } else if (state.sessionToolsState === "unattached") {
+    parts.push("Tools unattached");
   } else if (state.lastCheckpointError) {
     parts.push("Last checkpoint skipped");
   } else if (state.lastUsedTokens === 0 && state.checkpointCount === 0) {
@@ -238,6 +240,24 @@ function WorkingMemoryInspectorBody({
           FreeHand is paused because{" "}
           <strong className="font-medium text-foreground">Blackhole</strong> is
           enabled. Disable Blackhole in Installed Plugins to activate FreeHand.
+        </div>
+      ) : null}
+
+      {!state.isBlackholeRunning &&
+      state.enabled &&
+      state.sessionToolsState === "unattached" ? (
+        <div
+          role="status"
+          className="mb-3 rounded-sm border border-border bg-muted/50 px-3 py-2 text-xs leading-relaxed text-muted-foreground"
+        >
+          <strong className="font-medium text-foreground">
+            Tools not attached to this live session.
+          </strong>{" "}
+          This thread started while FreeHand was off or reloading. Stop and
+          resume the thread (or clear context) so the agent receives{" "}
+          <code className="font-mono text-foreground">freehand_checkpoint</code>{" "}
+          and{" "}
+          <code className="font-mono text-foreground">freehand_recall</code>.
         </div>
       ) : null}
 
@@ -554,9 +574,11 @@ function FreehandCardRow({ threadId }: ExperimentalThreadContextCardProps) {
           ? "Staged"
           : state.queuedWarmCheckpoint
             ? "Queued"
-            : state.checkpointCount === 0
-              ? "Ready"
-              : undefined;
+            : state.sessionToolsState === "unattached"
+              ? "Unattached"
+              : state.checkpointCount === 0
+                ? "Ready"
+                : undefined;
 
   return (
     <>

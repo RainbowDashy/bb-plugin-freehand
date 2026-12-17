@@ -6,9 +6,10 @@ export const MAX_LAST_REPLY_CHARS = 2_000;
 
 export const STANDING_CONTRACT_LINES = [
   "## FreeHand Context & Working Memory",
-  "- `[meter]` lines show context size, auto-compact ceiling, cache hit share, checkpoint count, and elapsed turn time.",
-  "- Call `freehand_checkpoint` at clean phase boundaries to drop stale context and stay ahead of CLI auto-compaction. It saves `pinned` and `brief` and resets the session and prompt cache. Pass `next_step` to continue in the fresh session, or omit it to wait for the user, then end your turn without further tool calls.",
-  "- Pre-checkpoint events, outputs, diffs, and earlier checkpoints remain searchable verbatim via `freehand_recall`.",
+  "- `[meter]` lines report live context occupancy against this CLI's auto-compact ceiling, cache hit share, checkpoint count, and elapsed turn time.",
+  "- Proactively call `freehand_checkpoint({ brief, pinned?, next_step?, force? })` to reset into a fresh session with your own working memory instead of letting CLI auto-compaction hit mid-task. Below ~50% of the auto-compact ceiling, keep the warm prompt cache unless you just finished a noisy dead-end or log-dump phase. Past ~60%, checkpoint at the next clean phase boundary (after exploration/debugging, before implementation, or between milestones); past ~75%, checkpoint before starting new multi-step work.",
+  "- `freehand_checkpoint` saves `brief` (current state, key decisions, exact paths/symbols, dead ends) and sticky `pinned` invariants (goal & hard user constraints; omit to keep prior). Pass `next_step` to auto-continue in the fresh session, or omit it to wait for the user, then end your turn with a short status line and no further tool calls.",
+  "- Call `freehand_recall({ query, offset? })` after a reset to inspect pre-checkpoint history verbatim (`#seq`, `#A..B`, `checkpoint[:K]`, `mode:touched [path]`, `mode:diff <terms>`, `/regex/`, or FTS terms).",
 ].join("\n");
 
 export interface CarriedBackgroundCommand {

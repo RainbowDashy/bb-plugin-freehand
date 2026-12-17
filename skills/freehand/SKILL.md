@@ -20,7 +20,7 @@ FreeHand gives threads live mid-turn token, auto-compact ceiling, and cache usag
 
 ## CLI commands (`bb freehand`)
 
-- `bb freehand status [thread] [--json]` (alias `bb freehand meter`): Show context usage, effective ceiling, cache %, active `CP #`, connected host hook status, and Blackhole coexistence state.
+- `bb freehand status [thread] [--json]` (alias `bb freehand meter`): Show context usage, effective ceiling, cache %, active `CP #`, session tool attachment state, connected host hook status, and Blackhole coexistence state.
 - `bb freehand checkpoint [thread] [--recover]`: Send a hidden `agent-only` warm checkpoint prompt with no user bubble in chat. Starts immediately when `idle` or queues behind an active turn. Pass `--recover` for immediate mechanical overflow recovery.
 - `bb freehand brief [thread] [--reset]`: Print the active `pinned` + `brief` + mechanical footer, or drop active working memory with `--reset` (preserving the recall archive).
 - `bb freehand recall <query> [--thread <id>] [--offset <n>]`: Query the thread's recall archive from the terminal.

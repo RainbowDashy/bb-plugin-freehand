@@ -311,8 +311,12 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
     ]);
     expect(frontierCfg.skills).toEqual(["freehand"]);
     expect(frontierCfg.instructions).toContain("FreeHand Context & Working Memory");
+    expect(frontierCfg.instructions).toContain("freehand_checkpoint({ brief, pinned?, next_step?, force? })");
+    expect(frontierCfg.instructions).toContain("freehand_recall({ query, offset? })");
     expect(frontierCfg.instructions).toContain("next_step");
     expect(frontierCfg.instructions).toContain("auto-compaction");
+    expect(frontierCfg.instructions).toContain("~60%");
+    expect(frontierCfg.instructions).toContain("~75%");
 
     // Small models get recall only by default
     for (const model of ["claude-haiku-4-5", "gemini-2.5-flash", "gpt-4o-mini", "luna-fast"]) {
@@ -1718,5 +1722,107 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
     );
     expect(revState.lastUsedTokens).toBe(370_530);
     expect(Math.round((revState.lastCachedTokens / revState.lastUsedTokens) * 100)).toBe(50);
+  });
+
+  it("tracks sessionToolsState (unattached -> attached / read_only) and propagates canCheckpoint in host session snapshots", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    // 1. Thread starts without configure() running (e.g. created during plugin reload or before install)
+    env.pushEvent("thr_unattached", {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_unattached" },
+    } as never);
+    env.pushEvent("thr_unattached", {
+      scope: { kind: "thread" },
+      type: "thread/contextWindowUsage/updated",
+      data: {
+        providerThreadId: "prov_unattached",
+        contextWindowUsage: {
+          usedTokens: 350_000,
+          modelContextWindow: 1_048_576,
+          estimated: false,
+        },
+      },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_unattached",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+
+    const beforeCfgState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_unattached" }),
+    );
+    expect(beforeCfgState.sessionToolsState).toBe("unattached");
+
+    const writeBefore = [...env.hostCalls]
+      .reverse()
+      .find((c) => c.method === "writeSession");
+    expect(writeBefore?.input).toMatchObject({
+      providerThreadId: "prov_unattached",
+      session: { canCheckpoint: false },
+    });
+
+    const statusUnattached = await harness.behavior.runCli(["status", "thr_unattached"]);
+    expect(statusUnattached.exitCode).toBe(0);
+    expect(statusUnattached.stdout).toContain("Session tools: NOT attached");
+
+    // 2. Session resumes and configure() attaches full FreeHand tools
+    await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: { id: "thr_unattached", title: "Resumed", parentThreadId: null, sourceThreadId: null },
+        provider: { id: "antigravity-plus", model: "gemini-4-neon" },
+      }),
+    );
+
+    const afterCfgState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_unattached" }),
+    );
+    expect(afterCfgState.sessionToolsState).toBe("attached");
+
+    // Next turn event syncs session snapshot with canCheckpoint: true
+    env.pushEvent("thr_unattached", {
+      scope: { kind: "turn", turnId: "t2" },
+      type: "turn/started",
+      data: { providerThreadId: "prov_unattached", turnId: "t2" },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_unattached",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+
+    const writeAfter = [...env.hostCalls]
+      .reverse()
+      .find((c) => c.method === "writeSession");
+    expect(writeAfter?.input).toMatchObject({
+      providerThreadId: "prov_unattached",
+      session: { model: "gemini-4-neon", canCheckpoint: true },
+    });
+
+    const statusAttached = await harness.behavior.runCli(["status", "thr_unattached"]);
+    expect(statusAttached.stdout).toContain("Session tools: attached");
+
+    // 3. Small-model thread gets read_only state and canCheckpoint: false
+    await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: { id: "thr_small", title: "Small", parentThreadId: null, sourceThreadId: null },
+        provider: { id: "claude-code", model: "claude-haiku-4-5" },
+      }),
+    );
+    const smallState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_small" }),
+    );
+    expect(smallState.sessionToolsState).toBe("read_only");
   });
 });

@@ -3,7 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import hostEntry from "../src/host.js";
+import hostEntry, {
+  buildMeterHookCommand,
+  isElectronExecPath,
+  isValidFreehandHookCommand,
+} from "../src/host.js";
 
 describe("host.ts syncHooks, session registry, and reload-safe dispose", () => {
   let rootTmp: string;
@@ -99,7 +103,7 @@ describe("host.ts syncHooks, session registry, and reload-safe dispose", () => {
     // Calling syncHooks(enabled: true) a second time must be idempotent (no duplicate entries).
     await harness.experimental_call("syncHooks", { enabled: true, ...dirs });
 
-    const expectedCmd = `${JSON.stringify(process.execPath)} ${JSON.stringify(res1.hookPath)}`;
+    const expectedCmd = buildMeterHookCommand(process.execPath, res1.hookPath);
 
     const agyJson = JSON.parse(fs.readFileSync(agyConfigPath, "utf8"));
     expect(agyJson["user-custom"]).toBeDefined();
@@ -212,6 +216,87 @@ describe("host.ts syncHooks, session registry, and reload-safe dispose", () => {
     await expect(
       harness.experimental_call("deleteSession", { providerThreadId: "../escape" }),
     ).rejects.toThrow(/Invalid providerThreadId/);
+
+    await harness.experimental_dispose();
+  });
+
+  it("prefixes ELECTRON_RUN_AS_NODE=1 for Electron hosts, rejects legacy Electron commands in status, and heals them on sync", async () => {
+    const macElectron = "/Applications/bb.app/Contents/MacOS/bb";
+    const hookPath = path.join(dataDir, "meter-hook.mjs");
+
+    expect(isElectronExecPath(macElectron, {} as NodeJS.ProcessVersions, {})).toBe(true);
+    expect(
+      isElectronExecPath("/usr/local/bin/node", { electron: "35.0.0" } as unknown as NodeJS.ProcessVersions, {}),
+    ).toBe(true);
+    expect(
+      isElectronExecPath("/usr/local/bin/node", {} as NodeJS.ProcessVersions, { ELECTRON_RUN_AS_NODE: "1" }),
+    ).toBe(true);
+    expect(isElectronExecPath("/usr/local/bin/node", {} as NodeJS.ProcessVersions, {})).toBe(false);
+
+    expect(buildMeterHookCommand(macElectron, hookPath, { isElectron: true, platform: "darwin" })).toBe(
+      `env ELECTRON_RUN_AS_NODE=1 ${JSON.stringify(macElectron)} ${JSON.stringify(hookPath)}`,
+    );
+    expect(buildMeterHookCommand("C:\\bb\\bb.exe", hookPath, { isElectron: true, platform: "win32" })).toBe(
+      `set ELECTRON_RUN_AS_NODE=1&& ${JSON.stringify("C:\\bb\\bb.exe")} ${JSON.stringify(hookPath)}`,
+    );
+    expect(buildMeterHookCommand("/usr/local/bin/node", hookPath, { isElectron: false, platform: "linux" })).toBe(
+      `${JSON.stringify("/usr/local/bin/node")} ${JSON.stringify(hookPath)}`,
+    );
+
+    const legacyBrokenCmd = `${JSON.stringify(macElectron)} ${JSON.stringify(hookPath)}`;
+    const fixedElectronCmd = `env ELECTRON_RUN_AS_NODE=1 ${legacyBrokenCmd}`;
+    expect(isValidFreehandHookCommand(legacyBrokenCmd, { isElectron: false })).toBe(false);
+    expect(isValidFreehandHookCommand(fixedElectronCmd, { isElectron: true })).toBe(true);
+    expect(
+      isValidFreehandHookCommand(`${JSON.stringify("/usr/local/bin/node")} ${JSON.stringify(hookPath)}`, {
+        isElectron: true,
+      }),
+    ).toBe(false);
+
+    // Seed broken legacy Electron hooks across agy, claude, and codex.
+    const agyConfigPath = path.join(geminiDir, "config", "hooks.json");
+    const claudeConfigPath = path.join(claudeDir, "settings.json");
+    const codexConfigPath = path.join(codexHome, "hooks.json");
+    fs.writeFileSync(
+      agyConfigPath,
+      JSON.stringify({ "bb-freehand": { PreInvocation: [{ type: "command", command: legacyBrokenCmd, timeout: 3 }] } }),
+    );
+    fs.writeFileSync(
+      claudeConfigPath,
+      JSON.stringify({
+        hooks: { PostToolUse: [{ matcher: ".*", hooks: [{ type: "command", command: legacyBrokenCmd, timeout: 3 }] }] },
+      }),
+    );
+    fs.writeFileSync(
+      codexConfigPath,
+      JSON.stringify({
+        hooks: { PostToolUse: [{ matcher: ".*", hooks: [{ type: "command", command: legacyBrokenCmd, timeout: 3 }] }] },
+      }),
+    );
+
+    const harness = experimental_createHostEntryHarness(hostEntry, {
+      experimental_paths: { dataDir, tempDir },
+    });
+    const dirs = {
+      geminiDirs: [geminiDir],
+      claudeDirs: [claudeDir],
+      codexHomes: [codexHome],
+      piAgentDirs: [piAgentDir],
+      ompAgentDirs: [ompAgentDir],
+    };
+
+    // getHooksStatus must flag broken Electron commands as NOT installed.
+    const staleStatus = await harness.experimental_call("getHooksStatus", dirs);
+    expect(staleStatus.agyInstalled).toBe(false);
+    expect(staleStatus.claudeInstalled).toBe(false);
+    expect(staleStatus.codexInstalled).toBe(false);
+
+    // syncHooks replaces all broken entries cleanly with the current working command.
+    await harness.experimental_call("syncHooks", { enabled: true, ...dirs });
+    const healedStatus = await harness.experimental_call("getHooksStatus", dirs);
+    expect(healedStatus.agyInstalled).toBe(true);
+    expect(healedStatus.claudeInstalled).toBe(true);
+    expect(healedStatus.codexInstalled).toBe(true);
 
     await harness.experimental_dispose();
   });

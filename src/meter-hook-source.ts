@@ -22,6 +22,17 @@ function computeCachePercent(cachedInputTokens, usedTokens) {
     : 0;
 }
 
+const METER_SOFT_CUE_PERCENT = 65;
+const METER_URGENT_CUE_PERCENT = 80;
+
+function getMeterCueBand(usedTokens, effectiveCeilingTokens) {
+  if (effectiveCeilingTokens <= 0 || usedTokens <= 0) return 0;
+  const pct = Math.min(999, Math.round((usedTokens / effectiveCeilingTokens) * 100));
+  if (pct >= METER_URGENT_CUE_PERCENT) return 2;
+  if (pct >= METER_SOFT_CUE_PERCENT) return 1;
+  return 0;
+}
+
 function formatMeterLine({
   step,
   usedTokens,
@@ -30,6 +41,7 @@ function formatMeterLine({
   cachedInputTokens,
   checkpointCount,
   elapsedMs,
+  canCheckpoint,
 }) {
   const usedStr = formatCompactTokens(usedTokens);
   let ctxPart;
@@ -52,6 +64,16 @@ function formatMeterLine({
   }
 
   const cachePct = computeCachePercent(cachedInputTokens, usedTokens);
+  const cueBand =
+    canCheckpoint !== false
+      ? getMeterCueBand(usedTokens, effectiveCeilingTokens)
+      : 0;
+  const cuePart =
+    cueBand === 2
+      ? " | nearing auto-compact — call freehand_checkpoint before new work"
+      : cueBand === 1
+        ? " | call freehand_checkpoint at next clean boundary"
+        : "";
 
   return (
     "[meter] step " +
@@ -63,7 +85,8 @@ function formatMeterLine({
     "% | CP #" +
     checkpointCount +
     " | " +
-    formatElapsed(elapsedMs)
+    formatElapsed(elapsedMs) +
+    cuePart
   );
 }
 
@@ -84,6 +107,8 @@ function readMeterState(meterPath, compactionGen) {
     lastEmittedTokens: 0,
     stepCount: 0,
     stepsSinceEmit: 0,
+    lastInvocationNum: -1,
+    lastCueBand: 0,
     compactionGen,
   };
   try {
@@ -96,6 +121,8 @@ function readMeterState(meterPath, compactionGen) {
         lastEmittedTokens: Number(parsed.lastEmittedTokens ?? 0),
         stepCount: Number(parsed.stepCount ?? 0),
         stepsSinceEmit: Number(parsed.stepsSinceEmit ?? 0),
+        lastInvocationNum: Number(parsed.lastInvocationNum ?? -1),
+        lastCueBand: Number(parsed.lastCueBand ?? 0),
         compactionGen,
       };
     }
@@ -358,6 +385,8 @@ function main() {
       ? Date.now() - session.turnStartedAtMs
       : 0;
 
+  const canCheckpoint = session.canCheckpoint !== false;
+
   const isAgy =
     session.providerId === "antigravity-plus" ||
     (typeof input.transcriptPath === "string" && input.transcriptPath.length > 0) ||
@@ -365,8 +394,8 @@ function main() {
     typeof input.conversationId === "string";
 
   if (isAgy) {
-    const invocationNum = Number(input.invocationNum ?? 0);
-    if (!Number.isFinite(invocationNum) || invocationNum < 1) {
+    const invocationNum = Number(input.invocationNum ?? -1);
+    if (!Number.isFinite(invocationNum) || invocationNum < 0) {
       writeJson({});
       return;
     }
@@ -376,9 +405,29 @@ function main() {
       session,
     );
     const estUsedTokens = base + trailingDelta;
+    if (estUsedTokens <= 0) {
+      writeJson({});
+      return;
+    }
+
+    const stepDelta =
+      meterState.lastInvocationNum >= 0 && invocationNum > meterState.lastInvocationNum
+        ? invocationNum - meterState.lastInvocationNum
+        : 1;
+    meterState.lastInvocationNum = invocationNum;
+    meterState.lastBaseTokens = base;
+    meterState.pendingDeltaTokens = trailingDelta;
+    meterState.stepCount += stepDelta;
+    meterState.stepsSinceEmit += stepDelta;
+
+    const effectiveCeilingTokens = Number(session.effectiveCeilingTokens ?? 0);
+    const cueBand = canCheckpoint
+      ? getMeterCueBand(estUsedTokens, effectiveCeilingTokens)
+      : 0;
     const shouldEmit =
-      invocationNum % interval === 0 ||
-      estUsedTokens - meterState.lastEmittedTokens >= SPIKE_DELTA_TOKENS;
+      meterState.stepsSinceEmit >= interval ||
+      estUsedTokens - meterState.lastEmittedTokens >= SPIKE_DELTA_TOKENS ||
+      cueBand > meterState.lastCueBand;
 
     if (!shouldEmit) {
       writeMeterState(meterPath, meterState);
@@ -386,21 +435,20 @@ function main() {
       return;
     }
 
-    meterState.lastBaseTokens = base;
-    meterState.pendingDeltaTokens = trailingDelta;
     meterState.lastEmittedTokens = estUsedTokens;
-    meterState.stepCount = invocationNum;
     meterState.stepsSinceEmit = 0;
+    meterState.lastCueBand = Math.max(meterState.lastCueBand, cueBand);
     writeMeterState(meterPath, meterState);
 
     const meterLine = formatMeterLine({
-      step: invocationNum,
+      step: Math.max(1, meterState.stepCount),
       usedTokens: estUsedTokens,
-      effectiveCeilingTokens: Number(session.effectiveCeilingTokens ?? 0),
+      effectiveCeilingTokens,
       modelContextWindow: Number(session.modelContextWindow ?? 0),
       cachedInputTokens: cached,
       checkpointCount: Number(session.checkpointCount ?? 0),
       elapsedMs,
+      canCheckpoint,
     });
 
     writeJson({
@@ -441,9 +489,14 @@ function main() {
     }
 
     const estUsedTokens = base + meterState.pendingDeltaTokens;
+    const effectiveCeilingTokens = Number(session.effectiveCeilingTokens ?? 0);
+    const cueBand = canCheckpoint
+      ? getMeterCueBand(estUsedTokens, effectiveCeilingTokens)
+      : 0;
     const shouldEmit =
       meterState.stepsSinceEmit >= interval ||
-      estUsedTokens - meterState.lastEmittedTokens >= SPIKE_DELTA_TOKENS;
+      estUsedTokens - meterState.lastEmittedTokens >= SPIKE_DELTA_TOKENS ||
+      cueBand > meterState.lastCueBand;
 
     if (!shouldEmit) {
       writeMeterState(meterPath, meterState);
@@ -453,16 +506,18 @@ function main() {
 
     meterState.stepsSinceEmit = 0;
     meterState.lastEmittedTokens = estUsedTokens;
+    meterState.lastCueBand = Math.max(meterState.lastCueBand, cueBand);
     writeMeterState(meterPath, meterState);
 
     const meterLine = formatMeterLine({
       step: Math.max(1, meterState.stepCount),
       usedTokens: estUsedTokens,
-      effectiveCeilingTokens: Number(session.effectiveCeilingTokens ?? 0),
+      effectiveCeilingTokens,
       modelContextWindow: Number(session.modelContextWindow ?? 0),
       cachedInputTokens: cached,
       checkpointCount: Number(session.checkpointCount ?? 0),
       elapsedMs,
+      canCheckpoint,
     });
 
     writeJson({
@@ -495,20 +550,6 @@ function main() {
   }
 
   const estUsedTokens = base + meterState.pendingDeltaTokens;
-  const shouldEmit =
-    meterState.stepsSinceEmit >= interval ||
-    estUsedTokens - meterState.lastEmittedTokens >= SPIKE_DELTA_TOKENS;
-
-  if (!shouldEmit) {
-    writeMeterState(meterPath, meterState);
-    writeJson({});
-    return;
-  }
-
-  meterState.stepsSinceEmit = 0;
-  meterState.lastEmittedTokens = estUsedTokens;
-  writeMeterState(meterPath, meterState);
-
   const modelContextWindow = Number(session.modelContextWindow ?? 0);
   let effectiveCeilingTokens = Number(session.effectiveCeilingTokens ?? 0);
   if (!(effectiveCeilingTokens > 0 && modelContextWindow > effectiveCeilingTokens)) {
@@ -518,6 +559,25 @@ function main() {
     }
   }
 
+  const cueBand = canCheckpoint
+    ? getMeterCueBand(estUsedTokens, effectiveCeilingTokens)
+    : 0;
+  const shouldEmit =
+    meterState.stepsSinceEmit >= interval ||
+    estUsedTokens - meterState.lastEmittedTokens >= SPIKE_DELTA_TOKENS ||
+    cueBand > meterState.lastCueBand;
+
+  if (!shouldEmit) {
+    writeMeterState(meterPath, meterState);
+    writeJson({});
+    return;
+  }
+
+  meterState.stepsSinceEmit = 0;
+  meterState.lastEmittedTokens = estUsedTokens;
+  meterState.lastCueBand = Math.max(meterState.lastCueBand, cueBand);
+  writeMeterState(meterPath, meterState);
+
   const meterLine = formatMeterLine({
     step: Math.max(1, meterState.stepCount),
     usedTokens: estUsedTokens,
@@ -526,6 +586,7 @@ function main() {
     cachedInputTokens: cached,
     checkpointCount: Number(session.checkpointCount ?? 0),
     elapsedMs,
+    canCheckpoint,
   });
 
   writeJson({
@@ -790,19 +851,6 @@ export default function bbFreehandMeterExtension(pi) {
         return undefined;
       }
 
-      const shouldEmit =
-        meterState.stepsSinceEmit >= interval ||
-        estUsedTokens - meterState.lastEmittedTokens >= SPIKE_DELTA_TOKENS;
-
-      if (!shouldEmit) {
-        writeMeterState(meterPath, meterState);
-        return undefined;
-      }
-
-      meterState.stepsSinceEmit = 0;
-      meterState.lastEmittedTokens = estUsedTokens;
-      writeMeterState(meterPath, meterState);
-
       const liveWin =
         typeof cu?.contextWindow === "number" && cu.contextWindow > 0
           ? cu.contextWindow
@@ -824,6 +872,25 @@ export default function bbFreehandMeterExtension(pi) {
         }
       }
 
+      const canCheckpoint = session.canCheckpoint !== false;
+      const cueBand = canCheckpoint
+        ? getMeterCueBand(estUsedTokens, effectiveCeilingTokens)
+        : 0;
+      const shouldEmit =
+        meterState.stepsSinceEmit >= interval ||
+        estUsedTokens - meterState.lastEmittedTokens >= SPIKE_DELTA_TOKENS ||
+        cueBand > meterState.lastCueBand;
+
+      if (!shouldEmit) {
+        writeMeterState(meterPath, meterState);
+        return undefined;
+      }
+
+      meterState.stepsSinceEmit = 0;
+      meterState.lastEmittedTokens = estUsedTokens;
+      meterState.lastCueBand = Math.max(meterState.lastCueBand, cueBand);
+      writeMeterState(meterPath, meterState);
+
       const startedAt =
         typeof session.turnStartedAtMs === "number" && session.turnStartedAtMs > 0
           ? session.turnStartedAtMs
@@ -838,6 +905,7 @@ export default function bbFreehandMeterExtension(pi) {
         cachedInputTokens: cachedTokens,
         checkpointCount: Number(session.checkpointCount ?? 0),
         elapsedMs,
+        canCheckpoint,
       });
 
       const nextContent = Array.isArray(event.content)

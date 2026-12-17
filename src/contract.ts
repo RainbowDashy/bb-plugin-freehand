@@ -2,6 +2,17 @@ import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 export const ANTIGRAVITY_AUTO_COMPACT_CEILING = 512_000;
+export const METER_SOFT_CUE_PERCENT = 65;
+export const METER_URGENT_CUE_PERCENT = 80;
+
+export const sessionToolsStateSchema = z.enum([
+  "attached",
+  "read_only",
+  "unattached",
+  "pending",
+]);
+
+export type SessionToolsState = z.infer<typeof sessionToolsStateSchema>;
 
 export const sessionSnapshotSchema = z
   .object({
@@ -17,6 +28,7 @@ export const sessionSnapshotSchema = z
     turnStartedAtMs: z.number().int().nonnegative(),
     updatedAtMs: z.number().int().nonnegative(),
     meterStepInterval: z.number().int().min(1).max(50),
+    canCheckpoint: z.boolean().optional(),
   })
   .strict();
 
@@ -129,6 +141,7 @@ export const threadInspectorStateSchema = z
     effectiveCeilingTokens: z.number().int().nonnegative().nullable(),
     providerId: z.string().nullable(),
     canRecoverOverflow: z.boolean(),
+    sessionToolsState: sessionToolsStateSchema,
     lastCheckpointError: z.string().nullable(),
     checkpoints: z.array(checkpointSummarySchema),
   })
@@ -244,6 +257,17 @@ export function formatContextSummary(
     : `${usedStr} / ${ceilStr} (${pct}%)`;
 }
 
+export function getMeterCueBand(
+  usedTokens: number,
+  effectiveCeilingTokens: number,
+): 0 | 1 | 2 {
+  if (effectiveCeilingTokens <= 0 || usedTokens <= 0) return 0;
+  const pct = Math.min(999, Math.round((usedTokens / effectiveCeilingTokens) * 100));
+  if (pct >= METER_URGENT_CUE_PERCENT) return 2;
+  if (pct >= METER_SOFT_CUE_PERCENT) return 1;
+  return 0;
+}
+
 export function formatMeterLine(params: {
   step: number;
   usedTokens: number;
@@ -252,6 +276,7 @@ export function formatMeterLine(params: {
   cachedInputTokens: number;
   checkpointCount: number;
   elapsedMs: number;
+  canCheckpoint?: boolean;
 }): string {
   const ctxPart = `ctx ${formatContextSummary(
     params.usedTokens,
@@ -262,6 +287,16 @@ export function formatMeterLine(params: {
     params.cachedInputTokens,
     params.usedTokens,
   );
+  const cueBand =
+    params.canCheckpoint !== false
+      ? getMeterCueBand(params.usedTokens, params.effectiveCeilingTokens)
+      : 0;
+  const cuePart =
+    cueBand === 2
+      ? " | nearing auto-compact — call freehand_checkpoint before new work"
+      : cueBand === 1
+        ? " | call freehand_checkpoint at next clean boundary"
+        : "";
 
-  return `[meter] step ${params.step} | ${ctxPart} | cached ${cachePct}% | CP #${params.checkpointCount} | ${formatElapsedMinutes(params.elapsedMs)}`;
+  return `[meter] step ${params.step} | ${ctxPart} | cached ${cachePct}% | CP #${params.checkpointCount} | ${formatElapsedMinutes(params.elapsedMs)}${cuePart}`;
 }

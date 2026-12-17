@@ -76,6 +76,52 @@ function isFreehandHookCommand(command: unknown): boolean {
   return typeof command === "string" && command.includes(HOOK_FILENAME);
 }
 
+export function isElectronExecPath(
+  execPath: string = process.execPath,
+  versions: NodeJS.ProcessVersions = process.versions,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (typeof (versions as Record<string, string | undefined>).electron === "string") {
+    return true;
+  }
+  if (env.ELECTRON_RUN_AS_NODE === "1") {
+    return true;
+  }
+  return /\.app\/Contents\/MacOS\//.test(execPath);
+}
+
+export function buildMeterHookCommand(
+  execPath: string,
+  hookPath: string,
+  options?: { isElectron?: boolean; platform?: NodeJS.Platform },
+): string {
+  const base = `${JSON.stringify(execPath)} ${JSON.stringify(hookPath)}`;
+  const isElectron = options?.isElectron ?? isElectronExecPath(execPath);
+  if (!isElectron) {
+    return base;
+  }
+  const platform = options?.platform ?? process.platform;
+  if (platform === "win32") {
+    return `set ELECTRON_RUN_AS_NODE=1&& ${base}`;
+  }
+  return `env ELECTRON_RUN_AS_NODE=1 ${base}`;
+}
+
+export function isValidFreehandHookCommand(
+  command: unknown,
+  options?: { isElectron?: boolean },
+): boolean {
+  if (!isFreehandHookCommand(command)) return false;
+  const cmd = command as string;
+  const needsElectronEnv =
+    (options?.isElectron ?? isElectronExecPath()) ||
+    /\.app\/Contents\/MacOS\//.test(cmd);
+  if (needsElectronEnv && !cmd.includes("ELECTRON_RUN_AS_NODE=1")) {
+    return false;
+  }
+  return true;
+}
+
 function patchAgyHooksFile(configPath: string, enabled: boolean, command: string): boolean {
   const { exists, data } = readJsonObject(configPath);
   if (!enabled && !exists) return false;
@@ -114,7 +160,7 @@ function isAgyHookInstalled(configPath: string): boolean {
       (h) =>
         typeof h === "object" &&
         h !== null &&
-        isFreehandHookCommand((h as Record<string, unknown>).command),
+        isValidFreehandHookCommand((h as Record<string, unknown>).command),
     );
   } catch {
     return false;
@@ -220,10 +266,10 @@ function isPostToolUseHookInstalled(configPath: string): boolean {
           (h) =>
             typeof h === "object" &&
             h !== null &&
-            isFreehandHookCommand((h as Record<string, unknown>).command),
+            isValidFreehandHookCommand((h as Record<string, unknown>).command),
         );
       }
-      return isFreehandHookCommand(obj.command);
+      return isValidFreehandHookCommand(obj.command);
     });
   } catch {
     return false;
@@ -322,7 +368,7 @@ export default experimental_defineHostEntry({
         writeFileAtomic(hookPath, METER_HOOK_SOURCE, 0o700);
       }
 
-      const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(hookPath)}`;
+      const command = buildMeterHookCommand(process.execPath, hookPath);
       const piOmpSource = buildPiOmpExtensionSource(sessionsDir);
 
       const agyPaths: string[] = [];

@@ -25,7 +25,7 @@ Every 5 model steps (or right after a tool dumps 20k+ tokens of output), a local
 [meter] step 10 | ctx 163.5k / 512k auto-compact (32%, 1.05M max) | cached 96% | CP #1 | 6.4m
 ```
 
-When a CLI auto-compacts below the model's full window, the meter shows that ceiling and percentage directly: `autoCompactAtTokens` from BB on Claude Code, the 512k server ceiling on Antigravity, live `getContextBreakdown().thresholdTokens` on OMP, `settings.json` `compaction.reserveTokens` on Pi, and `model_auto_compact_token_limit` from `config.toml` on Codex when set.
+When a CLI auto-compacts below the model's full window, the meter shows that ceiling and percentage directly: `autoCompactAtTokens` from BB on Claude Code, the 512k server ceiling on Antigravity, live `getContextBreakdown().thresholdTokens` on OMP, `settings.json` `compaction.reserveTokens` on Pi, and `model_auto_compact_token_limit` from `config.toml` on Codex when set. Once usage crosses 65% and 80% of that ceiling on checkpoint-capable threads, `[meter]` appends a short cue reminding the agent to checkpoint at the next clean boundary.
 
 Appending at the tail keeps the prompt prefix cache intact, adds no chat bubbles to your BB timeline, and does nothing when you run `agy`, `claude`, `codex`, `pi`, or `omp` in a terminal outside BB.
 
