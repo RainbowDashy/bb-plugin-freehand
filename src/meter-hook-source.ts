@@ -33,18 +33,20 @@ function formatMeterLine({
 }) {
   const usedStr = formatCompactTokens(usedTokens);
   let ctxPart;
-  if (effectiveCeilingTokens > 0 && modelContextWindow > effectiveCeilingTokens) {
-    ctxPart =
-      "ctx " +
-      usedStr +
-      " / " +
-      formatCompactTokens(effectiveCeilingTokens) +
-      " auto-compact (" +
-      formatCompactTokens(modelContextWindow) +
-      " max)";
-  } else if (effectiveCeilingTokens > 0) {
+  if (effectiveCeilingTokens > 0) {
     const pct = Math.min(999, Math.round((usedTokens / effectiveCeilingTokens) * 100));
-    ctxPart = "ctx " + usedStr + " / " + formatCompactTokens(effectiveCeilingTokens) + " (" + pct + "%)";
+    ctxPart =
+      modelContextWindow > effectiveCeilingTokens
+        ? "ctx " +
+          usedStr +
+          " / " +
+          formatCompactTokens(effectiveCeilingTokens) +
+          " auto-compact (" +
+          pct +
+          "%, " +
+          formatCompactTokens(modelContextWindow) +
+          " max)"
+        : "ctx " + usedStr + " / " + formatCompactTokens(effectiveCeilingTokens) + " (" + pct + "%)";
   } else {
     ctxPart = "ctx " + usedStr;
   }
@@ -111,6 +113,7 @@ function writeMeterState(meterPath, state) {
 
 export const METER_HOOK_SOURCE = `#!/usr/bin/env node
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -118,6 +121,27 @@ const CHUNK_BYTES = 64 * 1024;
 const MAX_SCAN_BYTES = 512 * 1024;
 const STALE_MS = 24 * 3600 * 1000;
 const SPIKE_DELTA_TOKENS = 20_000;
+
+function readCodexAutoCompactLimit() {
+  const codexHome = (process.env.CODEX_HOME || "").trim() || path.join(os.homedir(), ".codex");
+  let raw;
+  try {
+    raw = fs.readFileSync(path.join(codexHome, "config.toml"), "utf8");
+  } catch {
+    return null;
+  }
+  for (const rawLine of raw.split(/\\r?\\n/)) {
+    const line = rawLine.replace(/#.*$/, "").trim();
+    if (!line) continue;
+    if (line.startsWith("[")) break;
+    const limitMatch = /^model_auto_compact_token_limit\\s*=\\s*([0-9][0-9_]*)$/.exec(line);
+    if (limitMatch) {
+      const limit = Number(limitMatch[1].replace(/_/g, ""));
+      return Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : null;
+    }
+  }
+  return null;
+}
 
 function writeJson(obj) {
   process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -485,11 +509,20 @@ function main() {
   meterState.lastEmittedTokens = estUsedTokens;
   writeMeterState(meterPath, meterState);
 
+  const modelContextWindow = Number(session.modelContextWindow ?? 0);
+  let effectiveCeilingTokens = Number(session.effectiveCeilingTokens ?? 0);
+  if (!(effectiveCeilingTokens > 0 && modelContextWindow > effectiveCeilingTokens)) {
+    const codexLimit = readCodexAutoCompactLimit();
+    if (codexLimit !== null && modelContextWindow > codexLimit) {
+      effectiveCeilingTokens = codexLimit;
+    }
+  }
+
   const meterLine = formatMeterLine({
     step: Math.max(1, meterState.stepCount),
     usedTokens: estUsedTokens,
-    effectiveCeilingTokens: Number(session.effectiveCeilingTokens ?? 0),
-    modelContextWindow: Number(session.modelContextWindow ?? 0),
+    effectiveCeilingTokens,
+    modelContextWindow,
     cachedInputTokens: cached,
     checkpointCount: Number(session.checkpointCount ?? 0),
     elapsedMs,
@@ -514,10 +547,62 @@ export function buildPiOmpExtensionSource(sessionsDir: string): string {
   return `// Managed by bb-plugin-freehand. Passive mid-turn [meter] extension for Pi and OMP.
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const SESSIONS_DIR = ${JSON.stringify(sessionsDir)};
 const STALE_MS = 24 * 3600 * 1000;
 const SPIKE_DELTA_TOKENS = 20_000;
+const PI_DEFAULT_RESERVE_TOKENS = 16_384;
+
+function asRecord(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+
+function readJsonRecord(filePath) {
+  try {
+    return asRecord(JSON.parse(fs.readFileSync(filePath, "utf8")));
+  } catch {
+    return {};
+  }
+}
+
+function resolvePiAutoCompactCeiling(ctx, modelContextWindow) {
+  if (!(modelContextWindow > 0)) return null;
+  const extDir = path.dirname(fileURLToPath(import.meta.url));
+  const agentDir = path.basename(extDir) === "extensions" ? path.dirname(extDir) : extDir;
+  const globalCompaction = asRecord(readJsonRecord(path.join(agentDir, "settings.json")).compaction);
+  const projectCompaction =
+    typeof ctx?.cwd === "string" && ctx.cwd.length > 0
+      ? asRecord(readJsonRecord(path.join(ctx.cwd, ".pi", "settings.json")).compaction)
+      : {};
+
+  const enabled =
+    projectCompaction.enabled !== undefined
+      ? projectCompaction.enabled
+      : globalCompaction.enabled;
+  if (enabled === false) return null;
+
+  const modelOverrides = {
+    ...asRecord(globalCompaction.modelOverrides),
+    ...asRecord(projectCompaction.modelOverrides),
+  };
+  const modelKey =
+    ctx?.model?.provider && ctx?.model?.id ? ctx.model.provider + "/" + ctx.model.id : null;
+  const overrideReserve = modelKey ? modelOverrides[modelKey]?.reserveTokens : undefined;
+  const configuredReserve =
+    projectCompaction.reserveTokens !== undefined
+      ? projectCompaction.reserveTokens
+      : globalCompaction.reserveTokens;
+  const reserve =
+    typeof overrideReserve === "number" && Number.isFinite(overrideReserve) && overrideReserve >= 0
+      ? overrideReserve
+      : typeof configuredReserve === "number" && Number.isFinite(configuredReserve) && configuredReserve >= 0
+        ? configuredReserve
+        : PI_DEFAULT_RESERVE_TOKENS;
+
+  const threshold = Math.floor(modelContextWindow - reserve);
+  return threshold > 0 && threshold < modelContextWindow ? threshold : null;
+}
 
 ${SHARED_METER_RUNTIME_JS}
 
@@ -609,13 +694,36 @@ export default function bbFreehandMeterExtension(pi) {
   let activeTurnSeq = 0;
   let lastCountedTurnSeq = -1;
   let agentStartedAtMs = 0;
+  let liveOmpThreshold = null;
+  let breakdownPending = false;
+  let breakdownTurnSeq = -1;
 
-  pi.on("agent_start", () => {
+  function refreshOmpBreakdown(ctx, turnSeq) {
+    if (breakdownPending || typeof ctx?.getContextBreakdown !== "function") return;
+    breakdownPending = true;
+    breakdownTurnSeq = turnSeq;
+    Promise.resolve(ctx.getContextBreakdown())
+      .then((breakdown) => {
+        const threshold = breakdown?.thresholdTokens;
+        liveOmpThreshold =
+          typeof threshold === "number" && Number.isFinite(threshold) && threshold > 0
+            ? Math.floor(threshold)
+            : null;
+      })
+      .catch(() => {})
+      .finally(() => {
+        breakdownPending = false;
+      });
+  }
+
+  pi.on("agent_start", (_event, ctx) => {
     agentStartedAtMs = Date.now();
+    refreshOmpBreakdown(ctx, activeTurnSeq);
   });
 
-  pi.on("turn_start", () => {
+  pi.on("turn_start", (_event, ctx) => {
     activeTurnSeq += 1;
+    refreshOmpBreakdown(ctx, activeTurnSeq);
   });
 
   pi.on("tool_result", (event, ctx) => {
@@ -632,6 +740,10 @@ export default function bbFreehandMeterExtension(pi) {
 
       const tracked = resolveTrackedSession(ctx);
       if (!tracked) return undefined;
+
+      if (breakdownTurnSeq !== activeTurnSeq) {
+        refreshOmpBreakdown(ctx, activeTurnSeq);
+      }
 
       const { sessionKey, session } = tracked;
       const cu = ctx?.getContextUsage?.();
@@ -696,8 +808,21 @@ export default function bbFreehandMeterExtension(pi) {
           ? cu.contextWindow
           : Number(session.modelContextWindow ?? 0);
       const configuredCeiling = Number(session.effectiveCeilingTokens ?? 0);
-      const effectiveCeilingTokens = configuredCeiling > 0 ? configuredCeiling : liveWin;
-      const modelContextWindow = liveWin > 0 ? liveWin : effectiveCeilingTokens;
+      const modelContextWindow = liveWin > 0 ? liveWin : configuredCeiling;
+      let effectiveCeilingTokens = configuredCeiling > 0 ? configuredCeiling : liveWin;
+
+      if (!(effectiveCeilingTokens > 0 && modelContextWindow > effectiveCeilingTokens)) {
+        if (typeof ctx?.getContextBreakdown === "function") {
+          if (liveOmpThreshold !== null && modelContextWindow > liveOmpThreshold) {
+            effectiveCeilingTokens = liveOmpThreshold;
+          }
+        } else if (session.providerId === "pi") {
+          const piThreshold = resolvePiAutoCompactCeiling(ctx, modelContextWindow);
+          if (piThreshold !== null) {
+            effectiveCeilingTokens = piThreshold;
+          }
+        }
+      }
 
       const startedAt =
         typeof session.turnStartedAtMs === "number" && session.turnStartedAtMs > 0

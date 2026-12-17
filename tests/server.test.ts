@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
   appRpcContract,
+  computeEffectiveCeilingTokens,
   threadInspectorStateSchema,
   type ThreadInspectorState,
 } from "../src/contract.js";
@@ -310,6 +311,8 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
     ]);
     expect(frontierCfg.skills).toEqual(["freehand"]);
     expect(frontierCfg.instructions).toContain("FreeHand Context & Working Memory");
+    expect(frontierCfg.instructions).toContain("next_step");
+    expect(frontierCfg.instructions).toContain("auto-compaction");
 
     // Small models get recall only by default
     for (const model of ["claude-haiku-4-5", "gemini-2.5-flash", "gpt-4o-mini", "luna-fast"]) {
@@ -370,7 +373,7 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
     expect(sideChatCfg.tools.map((t) => t.name)).toEqual(["freehand_recall"]);
     expect(sideChatCfg.instructions).toContain("Never drop tests");
     expect(sideChatCfg.instructions).toContain("Core engine ready.");
-    expect(sideChatCfg.instructions).not.toContain("Calling `freehand_checkpoint`");
+    expect(sideChatCfg.instructions).not.toContain("freehand_checkpoint");
   });
 
   it("enforces background-task guard, minimum-work floor, wait-lock, mode:'start' continuation, and hop cap", async () => {
@@ -1440,5 +1443,280 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
     expect(forcedState.mechanicalFooter).toContain(
       '**Aborted background subagents on clear (1):** "Active researcher subagent"',
     );
+  });
+
+  it("clamps oversized autoCompactTokens, clears stale values on null snapshots, and prints percentages in CLI status", async () => {
+    expect(computeEffectiveCeilingTokens("claude-code", 200_000, 967_000)).toBe(200_000);
+    expect(computeEffectiveCeilingTokens("claude-code", 1_000_000, 400_000)).toBe(400_000);
+
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    env.pushEvent("thr_ctx", {
+      scope: { kind: "thread" },
+      type: "thread/contextWindowUsage/updated",
+      data: {
+        providerThreadId: "prov_ctx_1",
+        contextWindowUsage: {
+          usedTokens: 256_000,
+          modelContextWindow: 1_048_576,
+          estimated: false,
+          snapshot: {
+            capturedAt: "2026-12-17T00:00:00.000Z",
+            providerSessionId: "prov_ctx_1",
+            providerTurnId: null,
+            model: "claude-opus-4-6",
+            usedTokens: 256_000,
+            contextWindowTokens: 1_048_576,
+            autoCompactAtTokens: 512_000,
+            estimated: false,
+            categories: [],
+          },
+        },
+      },
+    } as never);
+
+    const statusAuto = await harness.behavior.runCli(["status", "thr_ctx"]);
+    expect(statusAuto.exitCode).toBe(0);
+    expect(statusAuto.stdout).toContain("Context: 256k / 512k auto-compact (50%, 1.05M max)");
+
+    // Switching to a snapshot with autoCompactAtTokens: null clears the previous ceiling.
+    env.pushEvent("thr_ctx", {
+      scope: { kind: "thread" },
+      type: "thread/contextWindowUsage/updated",
+      data: {
+        providerThreadId: "prov_ctx_1",
+        contextWindowUsage: {
+          usedTokens: 100_000,
+          modelContextWindow: 200_000,
+          estimated: false,
+          snapshot: {
+            capturedAt: "2026-12-17T00:01:00.000Z",
+            providerSessionId: "prov_ctx_1",
+            providerTurnId: null,
+            model: "claude-sonnet-4-5",
+            usedTokens: 100_000,
+            contextWindowTokens: 200_000,
+            autoCompactAtTokens: null,
+            estimated: false,
+            categories: [],
+          },
+        },
+      },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_ctx",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "claude-code",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+
+    const afterNull = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_ctx" }),
+    );
+    expect(afterNull.autoCompactTokens).toBeNull();
+    expect(afterNull.effectiveCeilingTokens).toBe(200_000);
+  });
+
+  it("keeps contextWindowUsage usedTokens authoritative over turn-cumulative tokenUsage and scales cache share accurately", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    // Exact captured sequence: contextWindowUsage reports live window (370,530),
+    // followed by end-of-turn tokenUsage summing 2 LLM calls (739,996 total, 367,112 cache read = ~50%).
+    env.pushEvent("thr_usage_bug", {
+      scope: { kind: "thread" },
+      type: "thread/contextWindowUsage/updated",
+      data: {
+        providerThreadId: "prov_u1",
+        contextWindowUsage: {
+          usedTokens: 370_530,
+          modelContextWindow: 1_048_576,
+          estimated: false,
+        },
+      },
+    } as never);
+    env.pushEvent("thr_usage_bug", {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "thread/tokenUsage/updated",
+      data: {
+        providerThreadId: "prov_u1",
+        tokenUsage: {
+          modelContextWindow: 1_048_576,
+          last: {
+            totalTokens: 739_996,
+            inputTokens: 371_788,
+            cachedInputTokens: 367_112,
+            cacheReadInputTokens: 367_112,
+            cacheWriteInputTokens: 0,
+            outputTokens: 1_096,
+            reasoningOutputTokens: 651,
+          },
+          total: {
+            totalTokens: 739_996,
+            inputTokens: 371_788,
+            cachedInputTokens: 367_112,
+            cacheReadInputTokens: 367_112,
+            cacheWriteInputTokens: 0,
+            outputTokens: 1_096,
+            reasoningOutputTokens: 651,
+          },
+        },
+      },
+    } as never);
+
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_usage_bug",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+
+    const state1 = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_usage_bug" }),
+    );
+    expect(state1.lastUsedTokens).toBe(370_530);
+    expect(Math.round((state1.lastCachedTokens / state1.lastUsedTokens) * 100)).toBe(50);
+
+    // Multi-step warm turn: 100k live context, 5 LLM calls (500k total, 390k cache read = 78%).
+    // Raw 390k against 100k would wrongly clamp to 100%; scaled cache stays 78%.
+    env.pushEvent("thr_usage_bug", {
+      scope: { kind: "thread" },
+      type: "thread/contextWindowUsage/updated",
+      data: {
+        providerThreadId: "prov_u1",
+        contextWindowUsage: {
+          usedTokens: 100_000,
+          modelContextWindow: 1_048_576,
+          estimated: false,
+        },
+      },
+    } as never);
+    env.pushEvent("thr_usage_bug", {
+      scope: { kind: "turn", turnId: "t2" },
+      type: "thread/tokenUsage/updated",
+      data: {
+        providerThreadId: "prov_u1",
+        tokenUsage: {
+          modelContextWindow: 1_048_576,
+          last: {
+            totalTokens: 500_000,
+            inputTokens: 100_000,
+            cachedInputTokens: 390_000,
+            cacheReadInputTokens: 390_000,
+            cacheWriteInputTokens: 0,
+            outputTokens: 10_000,
+            reasoningOutputTokens: 0,
+          },
+          total: {
+            totalTokens: 1_239_996,
+            inputTokens: 471_788,
+            cachedInputTokens: 757_112,
+            cacheReadInputTokens: 757_112,
+            cacheWriteInputTokens: 0,
+            outputTokens: 11_096,
+            reasoningOutputTokens: 651,
+          },
+        },
+      },
+    } as never);
+
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_usage_bug",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+
+    const state2 = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_usage_bug" }),
+    );
+    expect(state2.lastUsedTokens).toBe(100_000);
+    expect(Math.round((state2.lastCachedTokens / state2.lastUsedTokens) * 100)).toBe(78);
+
+    // Provider compaction resets cached tokens so stale pre-compaction cache counts do not carry over.
+    env.pushEvent("thr_usage_bug", {
+      scope: { kind: "thread" },
+      type: "thread/compacted",
+      data: { providerThreadId: "prov_u1" },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_usage_bug",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+    const afterCompact = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_usage_bug" }),
+    );
+    expect(afterCompact.lastCachedTokens).toBe(0);
+
+    // Reverse arrival order (tokenUsage first, then contextWindowUsage) rescales cached tokens into window units.
+    env.pushEvent("thr_usage_rev", {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "thread/tokenUsage/updated",
+      data: {
+        providerThreadId: "prov_rev_1",
+        tokenUsage: {
+          modelContextWindow: 1_048_576,
+          last: {
+            totalTokens: 739_996,
+            inputTokens: 371_788,
+            cachedInputTokens: 367_112,
+            cacheReadInputTokens: 367_112,
+            cacheWriteInputTokens: 0,
+            outputTokens: 1_096,
+            reasoningOutputTokens: 0,
+          },
+          total: {
+            totalTokens: 739_996,
+            inputTokens: 371_788,
+            cachedInputTokens: 367_112,
+            cacheReadInputTokens: 367_112,
+            cacheWriteInputTokens: 0,
+            outputTokens: 1_096,
+            reasoningOutputTokens: 0,
+          },
+        },
+      },
+    } as never);
+    env.pushEvent("thr_usage_rev", {
+      scope: { kind: "thread" },
+      type: "thread/contextWindowUsage/updated",
+      data: {
+        providerThreadId: "prov_rev_1",
+        contextWindowUsage: {
+          usedTokens: 370_530,
+          modelContextWindow: 1_048_576,
+          estimated: false,
+        },
+      },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_usage_rev",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+    const revState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_usage_rev" }),
+    );
+    expect(revState.lastUsedTokens).toBe(370_530);
+    expect(Math.round((revState.lastCachedTokens / revState.lastUsedTokens) * 100)).toBe(50);
   });
 });

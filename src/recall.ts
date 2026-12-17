@@ -115,6 +115,7 @@ export const FREEHAND_MIGRATIONS: readonly string[] = [
     settled INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (thread_id, item_id)
   )`,
+  `ALTER TABLE thread_state ADD COLUMN has_context_window_usage INTEGER NOT NULL DEFAULT 0`,
 ];
 
 export type RecallEntryKind = "user" | "assistant" | "tool" | "diff" | "system";

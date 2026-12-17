@@ -22,14 +22,16 @@ bb plugin install git:https://github.com/RainbowDashy/bb-plugin-freehand.git@mai
 Every 5 model steps (or right after a tool dumps 20k+ tokens of output), a local hook appends a one-line status note to the end of the model's context:
 
 ```text
-[meter] step 10 | ctx 163.5k / 512k auto-compact (1.05M max) | cached 96% | CP #1 | 6.4m
+[meter] step 10 | ctx 163.5k / 512k auto-compact (32%, 1.05M max) | cached 96% | CP #1 | 6.4m
 ```
+
+When a CLI auto-compacts below the model's full window, the meter shows that ceiling and percentage directly: `autoCompactAtTokens` from BB on Claude Code, the 512k server ceiling on Antigravity, live `getContextBreakdown().thresholdTokens` on OMP, `settings.json` `compaction.reserveTokens` on Pi, and `model_auto_compact_token_limit` from `config.toml` on Codex when set.
 
 Appending at the tail keeps the prompt prefix cache intact, adds no chat bubbles to your BB timeline, and does nothing when you run `agy`, `claude`, `codex`, `pi`, or `omp` in a terminal outside BB.
 
 ### Model-written checkpoints (`freehand_checkpoint`)
 
-When an agent finishes a noisy phase like log digging or debugging and decides shedding dead context is worth a cold cache start, it calls `freehand_checkpoint` and ends its turn. Working memory has three parts:
+When an agent finishes a noisy phase like log digging or debugging, it can call `freehand_checkpoint` to drop stale context and stay ahead of CLI auto-compaction. Working memory has three parts:
 
 - **`pinned`** carries your original goal and hard constraints forward automatically across checkpoints so early rules do not fade after two or three resets.
 - **`brief`** holds current state, key decisions, exact file paths, and dead ends to avoid.
@@ -48,9 +50,9 @@ Clearing the provider session does not throw history away. FreeHand indexes ever
 Most of the time you do not need to touch anything. FreeHand turns on by default for main frontier-model threads, and stays off on Side Chats and small fast models (Haiku, Flash, Mini) where self-managed resets hurt quality. Just steer and correct the agent in chat as usual.
 
 - **FreeHand pill in BB.** Sitting above the composer (or in the Thread Context Card on wide panes), it shows live context size, cache hit share, and checkpoint count.
-- **Checkpoint button.** Available when a thread is idle or mid-turn. If context has grown heavy, click **Checkpoint** (or **Queue checkpoint** in the inspector during an active turn) to send a hidden `agent-only` prompt—with no fake user bubble in chat—that wakes the warm, cached agent for one short turn to write its own `pinned` and `brief` before clearing, queueing cleanly behind the current turn if busy.
-- **Working memory inspector.** Click the FreeHand row to read what the agent currently holds in `Pinned`, `Brief`, `Mechanical Ground Truth`, and past `CP #1..#K` history, forget active working memory, or turn FreeHand off for that thread.
-- **Starting completely fresh.** Running BB's normal **Clear context** (`bb thread clear`) drops FreeHand's active working memory too, so a manual clear gives you a blank slate.
+- **Checkpoint button.** Click **Checkpoint** (or **Queue checkpoint** in the inspector during an active turn) when context gets heavy. BB sends a hidden `agent-only` prompt with no user bubble in chat, asking the warm agent to write its own `pinned` and `brief` before resetting. If a turn is already running, the request waits in the queue until that turn finishes.
+- **Working memory inspector.** Click the FreeHand row to read `Pinned`, `Brief`, `Mechanical Ground Truth`, and past `CP #1..#K` checkpoints, forget active memory, or turn FreeHand off for that thread.
+- **Starting fresh.** BB's normal **Clear context** (`bb thread clear`) also drops FreeHand's active working memory so a manual clear starts from a blank slate.
 
 ## CLI
 

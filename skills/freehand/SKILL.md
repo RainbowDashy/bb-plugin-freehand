@@ -5,7 +5,7 @@ description: "Inspect FreeHand context usage, stage or trigger working-memory ch
 
 # FreeHand
 
-FreeHand gives threads live mid-turn token and cache usage (`[meter]`), explicit context boundaries (`freehand_checkpoint`), and lossless FTS5 recall across cleared sessions (`freehand_recall`).
+FreeHand gives threads live mid-turn token, auto-compact ceiling, and cache usage (`[meter]`), explicit context boundaries (`freehand_checkpoint`), and lossless FTS5 recall across cleared sessions (`freehand_recall`).
 
 ## Agent tools
 
@@ -21,7 +21,7 @@ FreeHand gives threads live mid-turn token and cache usage (`[meter]`), explicit
 ## CLI commands (`bb freehand`)
 
 - `bb freehand status [thread] [--json]` (alias `bb freehand meter`): Show context usage, effective ceiling, cache %, active `CP #`, connected host hook status, and Blackhole coexistence state.
-- `bb freehand checkpoint [thread] [--recover]`: Send a hidden `agent-only` one-turn warm checkpoint prompt with no fake user bubble in chat (starts immediately when `idle` or queues cleanly behind an active turn), or run immediate mechanical overflow recovery with `--recover`.
+- `bb freehand checkpoint [thread] [--recover]`: Send a hidden `agent-only` warm checkpoint prompt with no user bubble in chat. Starts immediately when `idle` or queues behind an active turn. Pass `--recover` for immediate mechanical overflow recovery.
 - `bb freehand brief [thread] [--reset]`: Print the active `pinned` + `brief` + mechanical footer, or drop active working memory with `--reset` (preserving the recall archive).
 - `bb freehand recall <query> [--thread <id>] [--offset <n>]`: Query the thread's recall archive from the terminal.
 - `bb freehand hooks [sync|uninstall]`: Reconcile or remove `agy`, `claude-code`, `codex`, `pi`, and `omp` mid-turn meter hooks across connected hosts.

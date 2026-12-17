@@ -9,11 +9,20 @@ import {
   buildPiOmpExtensionSource,
 } from "../src/meter-hook-source.js";
 
-function runHook(hookPath: string, payload: unknown): Record<string, unknown> {
+function runHook(
+  hookPath: string,
+  payload: unknown,
+  envOverrides?: Record<string, string>,
+): Record<string, unknown> {
   const proc = spawnSync(process.execPath, [hookPath], {
     input: JSON.stringify(payload),
     encoding: "utf8",
     timeout: 5_000,
+    env: {
+      ...process.env,
+      CODEX_HOME: path.join(path.dirname(hookPath), "empty-codex-home"),
+      ...envOverrides,
+    },
   });
   expect(proc.status).toBe(0);
   expect(proc.stderr).toBe("");
@@ -132,7 +141,7 @@ describe("meter-hook.mjs subprocess execution", () => {
     expect(injectSteps).toHaveLength(1);
     const line1 = injectSteps[0]!.systemMessage.systemMessage;
     expect(line1).toContain("[meter] step 1");
-    expect(line1).toContain("512k auto-compact (1.05M max)");
+    expect(line1).toContain("512k auto-compact (32%, 1.05M max)");
     expect(line1).toContain("CP #1");
 
     // invocationNum=2 with no new spike stays silent
@@ -329,6 +338,64 @@ describe("meter-hook.mjs subprocess execution", () => {
         tool_response: "tiny",
       }),
     ).toEqual({});
+  });
+
+  it("reads top-level model_auto_compact_token_limit from CODEX_HOME/config.toml while ignoring nested tables", () => {
+    const codexHome = path.join(tmpDir, "codex-custom");
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(codexHome, "config.toml"),
+      [
+        "# User Codex config",
+        "model_auto_compact_token_limit = 180_000 # compact early",
+        "",
+        "[profiles.other]",
+        "model_auto_compact_token_limit = 90_000",
+      ].join("\n"),
+    );
+
+    writeSession("codex_cfg", {
+      providerId: "codex",
+      modelContextWindow: 258_400,
+      effectiveCeilingTokens: 258_400,
+      usedTokens: 74_000,
+      cachedInputTokens: 60_000,
+      checkpointCount: 0,
+      meterStepInterval: 1,
+    });
+
+    const out = runHook(
+      hookPath,
+      { session_id: "codex_cfg", transcript_path: null, tool_response: "ok" },
+      { CODEX_HOME: codexHome },
+    );
+    const line = (out.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(line).toContain("ctx 74k / 180k auto-compact (41%, 258.4k max)");
+
+    // Nested profile value alone (without top-level key) is ignored.
+    const nestedHome = path.join(tmpDir, "codex-nested");
+    fs.mkdirSync(nestedHome, { recursive: true });
+    fs.writeFileSync(
+      path.join(nestedHome, "config.toml"),
+      ["[profiles.other]", "model_auto_compact_token_limit = 90_000"].join("\n"),
+    );
+    writeSession("codex_nested", {
+      providerId: "codex",
+      modelContextWindow: 258_400,
+      effectiveCeilingTokens: 258_400,
+      usedTokens: 74_000,
+      cachedInputTokens: 60_000,
+      checkpointCount: 0,
+      meterStepInterval: 1,
+    });
+    const outNested = runHook(
+      hookPath,
+      { session_id: "codex_nested", transcript_path: null, tool_response: "ok" },
+      { CODEX_HOME: nestedHome },
+    );
+    expect((outNested.hookSpecificOutput as { additionalContext: string }).additionalContext).toContain(
+      "ctx 74k / 258.4k (29%)",
+    );
   });
 });
 
@@ -528,12 +595,185 @@ process.stdout.write(
     expect(out.res1.structuredContent).toEqual({ id: "note_1" });
     expect(out.res1.content).toHaveLength(2);
     expect(out.res1.content[1]?.text).toContain(
-      "[meter] step 1 | ctx 47k / 200k (24%) | cached 85% | CP #2",
+      "[meter] step 1 | ctx 47k / 183.6k auto-compact (26%, 200k max) | cached 85% | CP #2",
     );
     expect(out.parallelSibling).toBeNull();
     expect(out.res2).toBeNull();
-    expect(out.res3.content[1]?.text).toContain("[meter] step 3 | ctx 51k / 200k (26%)");
+    expect(out.res3.content[1]?.text).toContain(
+      "[meter] step 3 | ctx 51k / 183.6k auto-compact (28%, 200k max)",
+    );
     expect(out.ompRes.content[1]?.text).toContain("[meter] step 1 | ctx 25k / 200k (13%)");
+  });
+
+  it("resolves Pi compaction settings.json reserves and OMP getContextBreakdown thresholdTokens", () => {
+    const piAgentDir = path.join(tmpDir, "pi-agent");
+    const piExtDir = path.join(piAgentDir, "extensions");
+    const projectDir = path.join(tmpDir, "project");
+    fs.mkdirSync(piExtDir, { recursive: true });
+    fs.mkdirSync(path.join(projectDir, ".pi"), { recursive: true });
+
+    const piExtPath = path.join(piExtDir, "bb-freehand.js");
+    fs.writeFileSync(piExtPath, buildPiOmpExtensionSource(sessionsDir), { mode: 0o644 });
+
+    fs.writeFileSync(
+      path.join(piAgentDir, "settings.json"),
+      JSON.stringify({
+        compaction: {
+          enabled: true,
+          reserveTokens: 40_000,
+          modelOverrides: {
+            "anthropic/claude-sonnet-4-5": { reserveTokens: 60_000 },
+          },
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(projectDir, ".pi", "settings.json"),
+      JSON.stringify({ compaction: { enabled: false } }),
+    );
+
+    writeSession("pi_override", {
+      providerId: "pi",
+      modelContextWindow: 200_000,
+      effectiveCeilingTokens: 200_000,
+      meterStepInterval: 1,
+    });
+    writeSession("pi_disabled", {
+      providerId: "pi",
+      modelContextWindow: 200_000,
+      effectiveCeilingTokens: 200_000,
+      meterStepInterval: 1,
+    });
+    writeSession("omp_bd", {
+      providerId: "acp-omp",
+      modelContextWindow: 200_000,
+      effectiveCeilingTokens: 200_000,
+      meterStepInterval: 1,
+    });
+    writeSession("omp_off", {
+      providerId: "acp-omp",
+      modelContextWindow: 200_000,
+      effectiveCeilingTokens: 200_000,
+      meterStepInterval: 1,
+    });
+
+    const driverPath = path.join(tmpDir, "ceilings-driver.mjs");
+    fs.writeFileSync(
+      driverPath,
+      `import ext from ${JSON.stringify(piExtPath)};
+
+function createHarness() {
+  const handlers = new Map();
+  ext({
+    on(ev, fn) {
+      const list = handlers.get(ev) ?? [];
+      list.push(fn);
+      handlers.set(ev, list);
+    },
+  });
+  return {
+    emit(ev, event = {}, ctx = {}) {
+      let last;
+      for (const fn of handlers.get(ev) ?? []) {
+        last = fn(event, ctx);
+      }
+      return last;
+    },
+  };
+}
+
+// Pi model override reserveTokens: 60_000 -> 140k auto-compact
+const hPi = createHarness();
+hPi.emit("turn_start");
+const piOverride = hPi.emit(
+  "tool_result",
+  { toolName: "bash", content: [] },
+  {
+    model: { provider: "anthropic", id: "claude-sonnet-4-5" },
+    sessionManager: {
+      getSessionId: () => "pi_override",
+      getSessionFile: () => "/tmp/pi_override.jsonl",
+      getBranch: () => [],
+    },
+    getContextUsage: () => ({ tokens: 70_000, contextWindow: 200_000 }),
+  },
+);
+
+// Pi project settings.json compaction.enabled=false -> full 200k window
+const hPiOff = createHarness();
+hPiOff.emit("turn_start");
+const piDisabled = hPiOff.emit(
+  "tool_result",
+  { toolName: "bash", content: [] },
+  {
+    cwd: ${JSON.stringify(projectDir)},
+    model: { provider: "anthropic", id: "claude-sonnet-4-5" },
+    sessionManager: {
+      getSessionId: () => "pi_disabled",
+      getSessionFile: () => "/tmp/pi_disabled.jsonl",
+      getBranch: () => [],
+    },
+    getContextUsage: () => ({ tokens: 70_000, contextWindow: 200_000 }),
+  },
+);
+
+// OMP getContextBreakdown() returns thresholdTokens: 160_000
+const hOmp = createHarness();
+const ompCtx = {
+  sessionManager: {
+    getSessionId: () => "omp_bd",
+    getSessionFile: () => "/tmp/omp_bd.jsonl",
+    getBranch: () => [],
+  },
+  getContextUsage: () => ({ tokens: 80_000, contextWindow: 200_000 }),
+  getContextBreakdown: async () => ({ contextWindow: 200_000, thresholdTokens: 160_000 }),
+};
+hOmp.emit("turn_start", {}, ompCtx);
+await new Promise((r) => setTimeout(r, 10));
+const ompThreshold = hOmp.emit("tool_result", { toolName: "bash", content: [] }, ompCtx);
+
+// OMP getContextBreakdown() with compaction off (thresholdTokens omitted) -> full 200k window
+const hOmpOff = createHarness();
+const ompOffCtx = {
+  sessionManager: {
+    getSessionId: () => "omp_off",
+    getSessionFile: () => "/tmp/omp_off.jsonl",
+    getBranch: () => [],
+  },
+  getContextUsage: () => ({ tokens: 80_000, contextWindow: 200_000 }),
+  getContextBreakdown: async () => ({ contextWindow: 200_000 }),
+};
+hOmpOff.emit("turn_start", {}, ompOffCtx);
+await new Promise((r) => setTimeout(r, 10));
+const ompOff = hOmpOff.emit("tool_result", { toolName: "bash", content: [] }, ompOffCtx);
+
+process.stdout.write(
+  JSON.stringify({
+    piOverride: piOverride?.content?.[0]?.text ?? null,
+    piDisabled: piDisabled?.content?.[0]?.text ?? null,
+    ompThreshold: ompThreshold?.content?.[0]?.text ?? null,
+    ompOff: ompOff?.content?.[0]?.text ?? null,
+  }),
+);
+`,
+    );
+
+    const proc = spawnSync(process.execPath, [driverPath], {
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    expect(proc.status).toBe(0);
+    expect(proc.stderr).toBe("");
+    const out = JSON.parse(proc.stdout) as {
+      piOverride: string;
+      piDisabled: string;
+      ompThreshold: string;
+      ompOff: string;
+    };
+    expect(out.piOverride).toContain("ctx 70k / 140k auto-compact (50%, 200k max)");
+    expect(out.piDisabled).toContain("ctx 70k / 200k (35%)");
+    expect(out.ompThreshold).toContain("ctx 80k / 160k auto-compact (50%, 200k max)");
+    expect(out.ompOff).toContain("ctx 80k / 200k (40%)");
   });
 
   it("emits exact character-for-character formatMeterLine parity across meter-hook.mjs and bb-freehand.js", () => {
@@ -601,7 +841,7 @@ process.stdout.write(
       // Write separate session key for bb-freehand.js so its .meter.json starts fresh
       const piKey = `${c.key}_pi`;
       writeSession(piKey, {
-        providerId: "pi",
+        providerId: "acp-omp",
         usedTokens: c.usedTokens,
         effectiveCeilingTokens: c.effectiveCeilingTokens,
         modelContextWindow: c.modelContextWindow,

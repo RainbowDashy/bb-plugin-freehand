@@ -6,9 +6,9 @@ export const MAX_LAST_REPLY_CHARS = 2_000;
 
 export const STANDING_CONTRACT_LINES = [
   "## FreeHand Context & Working Memory",
-  "- `[meter]` lines report your current context usage, cache hit share, checkpoint count, and elapsed turn time.",
-  "- Calling `freehand_checkpoint` saves your working memory (`pinned` + `brief`), clears the live session (resetting the warm prompt cache), and starts fresh. Use it at natural phase boundaries only when shedding dead context is worth a cold session start, then end your turn without further tool calls.",
-  "- All pre-checkpoint events, outputs, diffs, and earlier checkpoints remain searchable verbatim via `freehand_recall`.",
+  "- `[meter]` lines show context size, auto-compact ceiling, cache hit share, checkpoint count, and elapsed turn time.",
+  "- Call `freehand_checkpoint` at clean phase boundaries to drop stale context and stay ahead of CLI auto-compaction. It saves `pinned` and `brief` and resets the session and prompt cache. Pass `next_step` to continue in the fresh session, or omit it to wait for the user, then end your turn without further tool calls.",
+  "- Pre-checkpoint events, outputs, diffs, and earlier checkpoints remain searchable verbatim via `freehand_recall`.",
 ].join("\n");
 
 export interface CarriedBackgroundCommand {
@@ -104,7 +104,7 @@ function formatCarriedBackgroundCommandsLine(
   });
   const extra =
     commands.length > maxDisplay ? `, +${commands.length - maxDisplay} more` : "";
-  return `- **Carried-over background commands (${commands.length}):** ${entries.join("; ")}${extra} — provider task handle reset on clear; detached daemons stay up (inspect log/port/PID directly or restart if terminated).`;
+  return `- **Carried-over background commands (${commands.length}):** ${entries.join("; ")}${extra}. Provider task handle reset on clear; detached daemons stay up (inspect log/port/PID directly or restart if terminated).`;
 }
 
 function formatAbortedSubagentsLine(

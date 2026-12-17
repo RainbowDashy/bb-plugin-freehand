@@ -13,6 +13,7 @@ import {
   computeCachePercent,
   computeEffectiveCeilingTokens,
   formatCompactTokens,
+  formatContextSummary,
   formatMeterLine,
   hostContract,
   type CheckpointSummary,
@@ -57,8 +58,8 @@ function isBackgroundAgentTaskType(taskType: string): boolean {
 
 const WARM_CHECKPOINT_PROMPT = [
   "The user requested a FreeHand working-memory checkpoint now.",
-  "Call `freehand_checkpoint` with a concise, high-signal `brief` (current state, key findings/decisions, exact paths/symbols, dead ends to avoid) and `pinned` (durable goal & hard user constraints if not yet pinned or needing revision).",
-  "Omit `next_step` so the session clears cleanly and waits for the user, then reply with a one-line status update.",
+  "Call `freehand_checkpoint` with a concise `brief` (current state, key decisions, exact paths and symbols, dead ends to avoid) and `pinned` (durable goal and user constraints if unset or changed).",
+  "Omit `next_step` so the session resets and waits for the user, then reply with a one-line status update.",
 ].join(" ");
 
 export const freehandCheckpointParams = z.object({
@@ -66,21 +67,21 @@ export const freehandCheckpointParams = z.object({
     .string()
     .min(1)
     .max(10_000)
-    .describe("State, paths, dead ends."),
+    .describe("State, paths, dead ends"),
   pinned: z
     .string()
     .max(2_000)
     .optional()
-    .describe("Sticky goal & rules."),
+    .describe("Goal & rules"),
   next_step: z
     .string()
     .max(2_000)
     .optional()
-    .describe("Next prompt."),
+    .describe("Auto-run prompt; omit to wait"),
   force: z
     .boolean()
     .optional()
-    .describe("Abort subagents."),
+    .describe("Abort subagents"),
 });
 
 export const freehandRecallParams = z.object({
@@ -88,7 +89,7 @@ export const freehandRecallParams = z.object({
     .string()
     .min(1)
     .max(500)
-    .describe("#seq, #A..B, checkpoint[:K], mode:touched|diff, /re/, FTS5."),
+    .describe("#seq, #A..B, checkpoint[:K], mode:touched|diff, /re/, FTS"),
   offset: z
     .number()
     .int()
@@ -128,6 +129,7 @@ interface ThreadStateRow {
   last_indexed_seq: number;
   last_used_tokens: number;
   last_cached_tokens: number;
+  has_context_window_usage: number;
   context_window_tokens: number | null;
   auto_compact_tokens: number | null;
   compaction_gen: number;
@@ -931,6 +933,7 @@ export default async function plugin(bb: BbPluginApi) {
     let overflowRecovered = state.overflow_recovered_since_idle;
     let lastUsedTokens = state.last_used_tokens;
     let lastCachedTokens = state.last_cached_tokens;
+    let hasContextWindowUsage = state.has_context_window_usage;
     let contextWindowTokens = state.context_window_tokens;
     let autoCompactTokens = state.auto_compact_tokens;
     let compactionGen = state.compaction_gen;
@@ -976,8 +979,18 @@ export default async function plugin(bb: BbPluginApi) {
               last.totalTokens > 0
                 ? last.totalTokens
                 : last.inputTokens + last.cachedInputTokens + last.outputTokens;
-            lastUsedTokens = computedTotal;
-            lastCachedTokens = last.cacheReadInputTokens ?? last.cachedInputTokens;
+            const rawCached = last.cacheReadInputTokens ?? last.cachedInputTokens;
+            if (hasContextWindowUsage === 0) {
+              lastUsedTokens = computedTotal;
+              lastCachedTokens = rawCached;
+            } else if (computedTotal > 0 && lastUsedTokens > 0) {
+              // tokenUsage.last can sum multiple LLM calls in a turn; keep live window occupancy
+              // from contextWindowUsage and scale only the cache-hit share into window units.
+              lastCachedTokens = Math.min(
+                lastUsedTokens,
+                Math.round((rawCached / computedTotal) * lastUsedTokens),
+              );
+            }
             if (ev.data.tokenUsage.modelContextWindow !== null) {
               contextWindowTokens = ev.data.tokenUsage.modelContextWindow;
             }
@@ -992,15 +1005,22 @@ export default async function plugin(bb: BbPluginApi) {
             }
             const cw = ev.data.contextWindowUsage;
             if (cw.usedTokens !== null) {
+              if (hasContextWindowUsage === 0 && lastUsedTokens > 0 && lastCachedTokens > 0) {
+                lastCachedTokens = Math.min(
+                  cw.usedTokens,
+                  Math.round((lastCachedTokens / lastUsedTokens) * cw.usedTokens),
+                );
+              } else if (lastCachedTokens > cw.usedTokens) {
+                lastCachedTokens = cw.usedTokens;
+              }
               lastUsedTokens = cw.usedTokens;
+              hasContextWindowUsage = 1;
             }
             if (cw.modelContextWindow !== null && cw.modelContextWindow > 0) {
               contextWindowTokens = cw.modelContextWindow;
             }
             if (cw.snapshot) {
-              if (cw.snapshot.autoCompactAtTokens !== null) {
-                autoCompactTokens = cw.snapshot.autoCompactAtTokens;
-              }
+              autoCompactTokens = cw.snapshot.autoCompactAtTokens;
               if (cw.snapshot.model) {
                 lastModel = cw.snapshot.model;
               }
@@ -1012,6 +1032,7 @@ export default async function plugin(bb: BbPluginApi) {
         case "thread/compacted": {
           if (!rootProviderThreadId || ev.data.providerThreadId === rootProviderThreadId) {
             compactionGen += 1;
+            lastCachedTokens = 0;
             sessionDirty = true;
           }
           break;
@@ -1030,6 +1051,7 @@ export default async function plugin(bb: BbPluginApi) {
             toolCallsSinceClear = 0;
             lastUsedTokens = 0;
             lastCachedTokens = 0;
+            hasContextWindowUsage = 0;
             lastCheckpointError = null;
             draftPinned = null;
             draftBrief = null;
@@ -1121,6 +1143,7 @@ export default async function plugin(bb: BbPluginApi) {
            last_indexed_seq = ?,
            last_used_tokens = ?,
            last_cached_tokens = ?,
+           has_context_window_usage = ?,
            context_window_tokens = ?,
            auto_compact_tokens = ?,
            compaction_gen = ?,
@@ -1147,6 +1170,7 @@ export default async function plugin(bb: BbPluginApi) {
       cursor,
       lastUsedTokens,
       lastCachedTokens,
+      hasContextWindowUsage,
       contextWindowTokens,
       autoCompactTokens,
       compactionGen,
@@ -1465,6 +1489,7 @@ export default async function plugin(bb: BbPluginApi) {
              tool_calls_since_clear = 0,
              last_used_tokens = 0,
              last_cached_tokens = 0,
+             has_context_window_usage = 0,
              last_error_category = NULL,
              updated_at_ms = ?
          WHERE thread_id = ?`,
@@ -1782,7 +1807,7 @@ export default async function plugin(bb: BbPluginApi) {
     bb.agents.registerTool({
     name: "freehand_checkpoint",
     description:
-      "Save working memory (pinned + brief), clear the live context at turn end, and optionally auto-start next_step in a fresh session.",
+      "Save working memory (pinned + brief), reset the live session at turn end, and either auto-start next_step or wait for the user if omitted.",
     experimental_alwaysListed: true,
     presentation: {
       label: {
@@ -2273,6 +2298,7 @@ export default async function plugin(bb: BbPluginApi) {
                tool_calls_since_clear = 0,
                last_used_tokens = 0,
                last_cached_tokens = 0,
+               has_context_window_usage = 0,
                updated_at_ms = ?
            WHERE thread_id = ?`,
         ).run(
@@ -2565,24 +2591,19 @@ export default async function plugin(bb: BbPluginApi) {
             }
 
             if (threadState) {
-              const used = formatCompactTokens(threadState.lastUsedTokens);
-              const ceil = threadState.effectiveCeilingTokens
-                ? formatCompactTokens(threadState.effectiveCeilingTokens)
-                : "unknown";
+              const ctxText = threadState.effectiveCeilingTokens
+                ? formatContextSummary(
+                    threadState.lastUsedTokens,
+                    threadState.effectiveCeilingTokens,
+                    threadState.contextWindowTokens ?? threadState.effectiveCeilingTokens,
+                  )
+                : `${formatCompactTokens(threadState.lastUsedTokens)} / unknown`;
               const cachePct = computeCachePercent(
                 threadState.lastCachedTokens,
                 threadState.lastUsedTokens,
               );
               lines.push(`Thread: ${threadState.threadId} (${threadState.enabled ? "enabled" : "disabled"})`);
-              lines.push(
-                `Context: ${used} / ${ceil}${
-                  threadState.contextWindowTokens &&
-                  threadState.effectiveCeilingTokens &&
-                  threadState.contextWindowTokens > threadState.effectiveCeilingTokens
-                    ? ` auto-compact (${formatCompactTokens(threadState.contextWindowTokens)} max)`
-                    : ""
-                } | cached ${cachePct}%`,
-              );
+              lines.push(`Context: ${ctxText} | cached ${cachePct}%`);
               lines.push(
                 `Working memory: CP #${threadState.checkpointCount} (${threadState.activeMemory ? "active" : "none"}${threadState.pendingCheckpoint ? ", checkpoint staged" : threadState.queuedWarmCheckpoint ? ", checkpoint queued" : ""})`,
               );

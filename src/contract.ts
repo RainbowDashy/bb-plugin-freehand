@@ -183,23 +183,21 @@ export function computeEffectiveCeilingTokens(
   contextWindowTokens: number | null,
   autoCompactTokens: number | null,
 ): number | null {
+  const validWindow =
+    contextWindowTokens !== null && contextWindowTokens > 0
+      ? contextWindowTokens
+      : null;
   if (autoCompactTokens !== null && autoCompactTokens > 0) {
-    return autoCompactTokens;
+    return validWindow !== null
+      ? Math.min(autoCompactTokens, validWindow)
+      : autoCompactTokens;
   }
   if (providerId === "antigravity-plus") {
-    if (
-      contextWindowTokens !== null &&
-      contextWindowTokens > 0 &&
-      contextWindowTokens < ANTIGRAVITY_AUTO_COMPACT_CEILING
-    ) {
-      return contextWindowTokens;
-    }
-    return ANTIGRAVITY_AUTO_COMPACT_CEILING;
+    return validWindow !== null
+      ? Math.min(validWindow, ANTIGRAVITY_AUTO_COMPACT_CEILING)
+      : ANTIGRAVITY_AUTO_COMPACT_CEILING;
   }
-  if (contextWindowTokens !== null && contextWindowTokens > 0) {
-    return contextWindowTokens;
-  }
-  return null;
+  return validWindow;
 }
 
 export function formatCompactTokens(tokens: number): string {
@@ -230,6 +228,22 @@ export function computeCachePercent(
   return Math.min(100, Math.max(0, Math.round((cachedTokens / usedTokens) * 100)));
 }
 
+export function formatContextSummary(
+  usedTokens: number,
+  effectiveCeilingTokens: number,
+  modelContextWindow: number,
+): string {
+  const usedStr = formatCompactTokens(usedTokens);
+  if (effectiveCeilingTokens <= 0) {
+    return usedStr;
+  }
+  const pct = Math.min(999, Math.round((usedTokens / effectiveCeilingTokens) * 100));
+  const ceilStr = formatCompactTokens(effectiveCeilingTokens);
+  return modelContextWindow > effectiveCeilingTokens
+    ? `${usedStr} / ${ceilStr} auto-compact (${pct}%, ${formatCompactTokens(modelContextWindow)} max)`
+    : `${usedStr} / ${ceilStr} (${pct}%)`;
+}
+
 export function formatMeterLine(params: {
   step: number;
   usedTokens: number;
@@ -239,19 +253,11 @@ export function formatMeterLine(params: {
   checkpointCount: number;
   elapsedMs: number;
 }): string {
-  const usedStr = formatCompactTokens(params.usedTokens);
-  const ceiling = params.effectiveCeilingTokens;
-  const maxWin = params.modelContextWindow;
-  let ctxPart: string;
-  if (ceiling > 0 && maxWin > ceiling) {
-    ctxPart = `ctx ${usedStr} / ${formatCompactTokens(ceiling)} auto-compact (${formatCompactTokens(maxWin)} max)`;
-  } else if (ceiling > 0) {
-    const pct = Math.min(999, Math.round((params.usedTokens / ceiling) * 100));
-    ctxPart = `ctx ${usedStr} / ${formatCompactTokens(ceiling)} (${pct}%)`;
-  } else {
-    ctxPart = `ctx ${usedStr}`;
-  }
-
+  const ctxPart = `ctx ${formatContextSummary(
+    params.usedTokens,
+    params.effectiveCeilingTokens,
+    params.modelContextWindow,
+  )}`;
   const cachePct = computeCachePercent(
     params.cachedInputTokens,
     params.usedTokens,

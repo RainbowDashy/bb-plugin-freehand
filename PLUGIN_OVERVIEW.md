@@ -1,12 +1,12 @@
-Long coding threads lose critical details when a provider hits its context ceiling and compacts in the middle of an edit. FreeHand Memory gives coding agents mid-turn visibility into their own token budget and lets them reset at natural phase boundaries with structured working memory while keeping every earlier event searchable.
+Long coding threads lose details when a CLI auto-compacts mid-edit. FreeHand Memory shows the agent its live token usage and auto-compact ceiling mid-turn, lets it checkpoint working memory at clean phase boundaries, and keeps pre-reset history searchable.
 
 ## What you get
 
-- **Live mid-turn `[meter]` updates** injected every 5 model steps (or after a 20k+ token output spike) across Antigravity (`antigravity-plus`), Claude Code (`claude-code`), Codex (`codex`), Pi (`pi`), and OMP (`acp-omp`), without invalidating the prompt prefix cache or adding chat noise.
-- **Model-authored checkpoints (`freehand_checkpoint`)** combining sticky `pinned` goals and constraints, an active `brief` (current state, key paths, dead ends), and BB-recorded mechanical ground truth (touched files, post-stage actions, and last visible reply).
-- **Lossless thread archive (`freehand_recall`)** backed by local SQLite FTS5 so fresh sessions can read exact sequence ranges (`#140..150`), modified files (`mode:touched`), diffs (`mode:diff`), prior checkpoints (`checkpoint:1`), regexes, or search terms verbatim.
-- **Thread context pill and Working Memory inspector** above the composer for viewing live token usage, cache hit share, and `CP #1..#K` history, triggering or queueing a hidden `agent-only` warm checkpoint (with no fake user bubble in chat, queuing cleanly behind an active turn if busy), or running **Recover** after a `context-window-exceeded` error.
-- **`bb freehand` CLI** (`status`, `checkpoint`, `brief`, `recall`, `hooks`) for inspecting or managing working memory and host hooks from the terminal.
+- **Live mid-turn `[meter]` updates.** Appended every 5 model steps (or after a 20k+ token spike) across Antigravity (`antigravity-plus`), Claude Code (`claude-code`), Codex (`codex`), Pi (`pi`), and OMP (`acp-omp`). Shows the percentage toward each CLI's auto-compact ceiling without breaking the prompt cache or adding chat bubbles.
+- **Model-authored checkpoints (`freehand_checkpoint`).** Saves sticky `pinned` goals and constraints, an active `brief` (current state, paths, dead ends), and BB-recorded mechanical ground truth (touched files, carried-over background commands, post-stage actions, and last visible reply).
+- **Lossless thread archive (`freehand_recall`).** Backed by local SQLite FTS5 so fresh sessions can read exact event ranges (`#140..150`), modified files (`mode:touched`), diffs (`mode:diff`), prior checkpoints (`checkpoint:1`), regexes, or search terms verbatim.
+- **Thread context pill and inspector.** Shows live context size, cache hit share, and `CP #1..#K` history above the composer. Lets you trigger or queue a hidden `agent-only` checkpoint (with no user bubble in chat) or run **Recover** after a `context-window-exceeded` error.
+- **`bb freehand` CLI.** Run `status`, `checkpoint`, `brief`, `recall`, or `hooks` to inspect or manage working memory and host hooks from the terminal.
 
 ## Requirements
 
