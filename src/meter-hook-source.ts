@@ -22,14 +22,71 @@ function computeCachePercent(cachedInputTokens, usedTokens) {
     : 0;
 }
 
+const DEFAULT_CHECKPOINT_THRESHOLD = "65%";
 const METER_SOFT_CUE_PERCENT = 65;
 const METER_URGENT_CUE_PERCENT = 80;
 
-function getMeterCueBand(usedTokens, effectiveCeilingTokens) {
-  if (effectiveCeilingTokens <= 0 || usedTokens <= 0) return 0;
-  const pct = Math.min(999, Math.round((usedTokens / effectiveCeilingTokens) * 100));
-  if (pct >= METER_URGENT_CUE_PERCENT) return 2;
-  if (pct >= METER_SOFT_CUE_PERCENT) return 1;
+function parseCheckpointThreshold(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed || /^(?:off|none|0)$/i.test(trimmed)) {
+    return { kind: "off" };
+  }
+  const pctMatch = /^(\\d+(?:\\.\\d+)?)\\s*%$/.exec(trimmed);
+  if (pctMatch) {
+    const pct = Number(pctMatch[1]);
+    if (!Number.isFinite(pct) || pct < 10 || pct > 95) {
+      return null;
+    }
+    return { kind: "percent", percent: Math.round(pct) };
+  }
+  const tokMatch = /^([0-9][0-9_,]*(?:\\.[0-9]+)?)\\s*([km])?$/i.exec(trimmed);
+  if (tokMatch) {
+    const num = Number(tokMatch[1].replace(/[,_]/g, ""));
+    if (!Number.isFinite(num) || num <= 0) {
+      return null;
+    }
+    const unit = (tokMatch[2] || "").toLowerCase();
+    const mult = unit === "m" ? 1_000_000 : unit === "k" ? 1_000 : 1;
+    const tokens = Math.round(num * mult);
+    if (tokens < 10_000 || tokens > 10_000_000) {
+      return null;
+    }
+    return { kind: "tokens", tokens };
+  }
+  return null;
+}
+
+function getMeterCueBand(usedTokens, effectiveCeilingTokens, checkpointThreshold) {
+  if (usedTokens <= 0) return 0;
+  const parsed =
+    parseCheckpointThreshold(
+      checkpointThreshold !== undefined ? checkpointThreshold : DEFAULT_CHECKPOINT_THRESHOLD,
+    ) || { kind: "percent", percent: METER_SOFT_CUE_PERCENT };
+  if (parsed.kind === "off") return 0;
+
+  if (parsed.kind === "percent") {
+    if (effectiveCeilingTokens <= 0) return 0;
+    const pct = Math.min(999, Math.round((usedTokens / effectiveCeilingTokens) * 100));
+    const softPct = parsed.percent;
+    const urgentPct = Math.max(softPct, Math.min(92, softPct + 15));
+    if (pct >= urgentPct) return 2;
+    if (pct >= softPct) return 1;
+    return 0;
+  }
+
+  const softTokens =
+    effectiveCeilingTokens > 0
+      ? Math.min(parsed.tokens, Math.round(effectiveCeilingTokens * 0.85))
+      : parsed.tokens;
+  const rawUrgent = Math.round(parsed.tokens * 1.2);
+  const urgentTokens = Math.max(
+    softTokens,
+    effectiveCeilingTokens > 0
+      ? Math.min(rawUrgent, Math.round(effectiveCeilingTokens * 0.9))
+      : rawUrgent,
+  );
+  if (usedTokens >= urgentTokens) return 2;
+  if (usedTokens >= softTokens) return 1;
   return 0;
 }
 
@@ -42,6 +99,7 @@ function formatMeterLine({
   checkpointCount,
   elapsedMs,
   canCheckpoint,
+  checkpointThreshold,
 }) {
   const usedStr = formatCompactTokens(usedTokens);
   let ctxPart;
@@ -66,11 +124,16 @@ function formatMeterLine({
   const cachePct = computeCachePercent(cachedInputTokens, usedTokens);
   const cueBand =
     canCheckpoint !== false
-      ? getMeterCueBand(usedTokens, effectiveCeilingTokens)
+      ? getMeterCueBand(usedTokens, effectiveCeilingTokens, checkpointThreshold)
       : 0;
+  const nearAutoCompact =
+    effectiveCeilingTokens > 0 &&
+    Math.round((usedTokens / effectiveCeilingTokens) * 100) >= METER_URGENT_CUE_PERCENT;
   const cuePart =
     cueBand === 2
-      ? " | nearing auto-compact — call freehand_checkpoint before new work"
+      ? nearAutoCompact
+        ? " | nearing auto-compact — call freehand_checkpoint before new work"
+        : " | past checkpoint target — call freehand_checkpoint before new work"
       : cueBand === 1
         ? " | call freehand_checkpoint at next clean boundary"
         : "";
@@ -109,6 +172,7 @@ function readMeterState(meterPath, compactionGen) {
     stepsSinceEmit: 0,
     lastInvocationNum: -1,
     lastCueBand: 0,
+    lastCueThreshold: "",
     compactionGen,
   };
   try {
@@ -123,6 +187,7 @@ function readMeterState(meterPath, compactionGen) {
         stepsSinceEmit: Number(parsed.stepsSinceEmit ?? 0),
         lastInvocationNum: Number(parsed.lastInvocationNum ?? -1),
         lastCueBand: Number(parsed.lastCueBand ?? 0),
+        lastCueThreshold: typeof parsed.lastCueThreshold === "string" ? parsed.lastCueThreshold : "",
         compactionGen,
       };
     }
@@ -386,6 +451,14 @@ function main() {
       : 0;
 
   const canCheckpoint = session.canCheckpoint !== false;
+  const checkpointThreshold =
+    typeof session.checkpointThreshold === "string"
+      ? session.checkpointThreshold
+      : DEFAULT_CHECKPOINT_THRESHOLD;
+  if (meterState.lastCueThreshold !== checkpointThreshold) {
+    meterState.lastCueThreshold = checkpointThreshold;
+    meterState.lastCueBand = 0;
+  }
 
   const isAgy =
     session.providerId === "antigravity-plus" ||
@@ -422,7 +495,7 @@ function main() {
 
     const effectiveCeilingTokens = Number(session.effectiveCeilingTokens ?? 0);
     const cueBand = canCheckpoint
-      ? getMeterCueBand(estUsedTokens, effectiveCeilingTokens)
+      ? getMeterCueBand(estUsedTokens, effectiveCeilingTokens, checkpointThreshold)
       : 0;
     const shouldEmit =
       meterState.stepsSinceEmit >= interval ||
@@ -449,6 +522,7 @@ function main() {
       checkpointCount: Number(session.checkpointCount ?? 0),
       elapsedMs,
       canCheckpoint,
+      checkpointThreshold,
     });
 
     writeJson({
@@ -491,7 +565,7 @@ function main() {
     const estUsedTokens = base + meterState.pendingDeltaTokens;
     const effectiveCeilingTokens = Number(session.effectiveCeilingTokens ?? 0);
     const cueBand = canCheckpoint
-      ? getMeterCueBand(estUsedTokens, effectiveCeilingTokens)
+      ? getMeterCueBand(estUsedTokens, effectiveCeilingTokens, checkpointThreshold)
       : 0;
     const shouldEmit =
       meterState.stepsSinceEmit >= interval ||
@@ -518,6 +592,7 @@ function main() {
       checkpointCount: Number(session.checkpointCount ?? 0),
       elapsedMs,
       canCheckpoint,
+      checkpointThreshold,
     });
 
     writeJson({
@@ -560,7 +635,7 @@ function main() {
   }
 
   const cueBand = canCheckpoint
-    ? getMeterCueBand(estUsedTokens, effectiveCeilingTokens)
+    ? getMeterCueBand(estUsedTokens, effectiveCeilingTokens, checkpointThreshold)
     : 0;
   const shouldEmit =
     meterState.stepsSinceEmit >= interval ||
@@ -587,6 +662,7 @@ function main() {
     checkpointCount: Number(session.checkpointCount ?? 0),
     elapsedMs,
     canCheckpoint,
+    checkpointThreshold,
   });
 
   writeJson({
@@ -873,8 +949,16 @@ export default function bbFreehandMeterExtension(pi) {
       }
 
       const canCheckpoint = session.canCheckpoint !== false;
+      const checkpointThreshold =
+        typeof session.checkpointThreshold === "string"
+          ? session.checkpointThreshold
+          : DEFAULT_CHECKPOINT_THRESHOLD;
+      if (meterState.lastCueThreshold !== checkpointThreshold) {
+        meterState.lastCueThreshold = checkpointThreshold;
+        meterState.lastCueBand = 0;
+      }
       const cueBand = canCheckpoint
-        ? getMeterCueBand(estUsedTokens, effectiveCeilingTokens)
+        ? getMeterCueBand(estUsedTokens, effectiveCeilingTokens, checkpointThreshold)
         : 0;
       const shouldEmit =
         meterState.stepsSinceEmit >= interval ||
@@ -906,6 +990,7 @@ export default function bbFreehandMeterExtension(pi) {
         checkpointCount: Number(session.checkpointCount ?? 0),
         elapsedMs,
         canCheckpoint,
+        checkpointThreshold,
       });
 
       const nextContent = Array.isArray(event.content)

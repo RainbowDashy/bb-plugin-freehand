@@ -2,8 +2,44 @@ import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 export const ANTIGRAVITY_AUTO_COMPACT_CEILING = 512_000;
+export const DEFAULT_CHECKPOINT_THRESHOLD = "65%";
 export const METER_SOFT_CUE_PERCENT = 65;
 export const METER_URGENT_CUE_PERCENT = 80;
+
+export type ParsedCheckpointThreshold =
+  | { kind: "off" }
+  | { kind: "percent"; percent: number }
+  | { kind: "tokens"; tokens: number };
+
+export function parseCheckpointThreshold(raw: string): ParsedCheckpointThreshold | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /^(?:off|none|0)$/i.test(trimmed)) {
+    return { kind: "off" };
+  }
+  const pctMatch = /^(\d+(?:\.\d+)?)\s*%$/.exec(trimmed);
+  if (pctMatch) {
+    const pct = Number(pctMatch[1]);
+    if (!Number.isFinite(pct) || pct < 10 || pct > 95) {
+      return null;
+    }
+    return { kind: "percent", percent: Math.round(pct) };
+  }
+  const tokMatch = /^([0-9][0-9_,]*(?:\.[0-9]+)?)\s*([km])?$/i.exec(trimmed);
+  if (tokMatch) {
+    const num = Number(tokMatch[1]!.replace(/[,_]/g, ""));
+    if (!Number.isFinite(num) || num <= 0) {
+      return null;
+    }
+    const unit = (tokMatch[2] ?? "").toLowerCase();
+    const mult = unit === "m" ? 1_000_000 : unit === "k" ? 1_000 : 1;
+    const tokens = Math.round(num * mult);
+    if (tokens < 10_000 || tokens > 10_000_000) {
+      return null;
+    }
+    return { kind: "tokens", tokens };
+  }
+  return null;
+}
 
 export const sessionToolsStateSchema = z.enum([
   "attached",
@@ -29,6 +65,7 @@ export const sessionSnapshotSchema = z
     updatedAtMs: z.number().int().nonnegative(),
     meterStepInterval: z.number().int().min(1).max(50),
     canCheckpoint: z.boolean().optional(),
+    checkpointThreshold: z.string().optional(),
   })
   .strict();
 
@@ -260,11 +297,39 @@ export function formatContextSummary(
 export function getMeterCueBand(
   usedTokens: number,
   effectiveCeilingTokens: number,
+  checkpointThreshold: string = DEFAULT_CHECKPOINT_THRESHOLD,
 ): 0 | 1 | 2 {
-  if (effectiveCeilingTokens <= 0 || usedTokens <= 0) return 0;
-  const pct = Math.min(999, Math.round((usedTokens / effectiveCeilingTokens) * 100));
-  if (pct >= METER_URGENT_CUE_PERCENT) return 2;
-  if (pct >= METER_SOFT_CUE_PERCENT) return 1;
+  if (usedTokens <= 0) return 0;
+  const parsed =
+    parseCheckpointThreshold(checkpointThreshold) ?? {
+      kind: "percent" as const,
+      percent: METER_SOFT_CUE_PERCENT,
+    };
+  if (parsed.kind === "off") return 0;
+
+  if (parsed.kind === "percent") {
+    if (effectiveCeilingTokens <= 0) return 0;
+    const pct = Math.min(999, Math.round((usedTokens / effectiveCeilingTokens) * 100));
+    const softPct = parsed.percent;
+    const urgentPct = Math.max(softPct, Math.min(92, softPct + 15));
+    if (pct >= urgentPct) return 2;
+    if (pct >= softPct) return 1;
+    return 0;
+  }
+
+  const softTokens =
+    effectiveCeilingTokens > 0
+      ? Math.min(parsed.tokens, Math.round(effectiveCeilingTokens * 0.85))
+      : parsed.tokens;
+  const rawUrgent = Math.round(parsed.tokens * 1.2);
+  const urgentTokens = Math.max(
+    softTokens,
+    effectiveCeilingTokens > 0
+      ? Math.min(rawUrgent, Math.round(effectiveCeilingTokens * 0.9))
+      : rawUrgent,
+  );
+  if (usedTokens >= urgentTokens) return 2;
+  if (usedTokens >= softTokens) return 1;
   return 0;
 }
 
@@ -277,6 +342,7 @@ export function formatMeterLine(params: {
   checkpointCount: number;
   elapsedMs: number;
   canCheckpoint?: boolean;
+  checkpointThreshold?: string;
 }): string {
   const ctxPart = `ctx ${formatContextSummary(
     params.usedTokens,
@@ -289,11 +355,21 @@ export function formatMeterLine(params: {
   );
   const cueBand =
     params.canCheckpoint !== false
-      ? getMeterCueBand(params.usedTokens, params.effectiveCeilingTokens)
+      ? getMeterCueBand(
+          params.usedTokens,
+          params.effectiveCeilingTokens,
+          params.checkpointThreshold,
+        )
       : 0;
+  const nearAutoCompact =
+    params.effectiveCeilingTokens > 0 &&
+    Math.round((params.usedTokens / params.effectiveCeilingTokens) * 100) >=
+      METER_URGENT_CUE_PERCENT;
   const cuePart =
     cueBand === 2
-      ? " | nearing auto-compact — call freehand_checkpoint before new work"
+      ? nearAutoCompact
+        ? " | nearing auto-compact — call freehand_checkpoint before new work"
+        : " | past checkpoint target — call freehand_checkpoint before new work"
       : cueBand === 1
         ? " | call freehand_checkpoint at next clean boundary"
         : "";

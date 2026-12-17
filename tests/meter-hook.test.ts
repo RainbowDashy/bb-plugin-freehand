@@ -285,6 +285,110 @@ describe("meter-hook.mjs subprocess execution", () => {
     expect(roLine).not.toContain("freehand_checkpoint");
   });
 
+  it("supports custom checkpointThreshold token targets (e.g. 400k), smaller-window safety clamping, and off mode", () => {
+    // 1. "400k" on 512k Antigravity: silent cue at 350k (68%), soft cue at 400k (78%), urgent cue at 465k (91%)
+    writeSession("agy_400k", {
+      providerId: "antigravity-plus",
+      modelContextWindow: 1_048_576,
+      effectiveCeilingTokens: 512_000,
+      usedTokens: 350_000,
+      cachedInputTokens: 330_000,
+      checkpointCount: 0,
+      meterStepInterval: 5,
+      checkpointThreshold: "400k",
+    });
+    const at350 = runHook(hookPath, { conversationId: "agy_400k", invocationNum: 1 });
+    const at350Line = (at350.injectSteps as Array<{ systemMessage: { systemMessage: string } }>)[0]!
+      .systemMessage.systemMessage;
+    expect(at350Line).toContain("(68%, 1.05M max)");
+    expect(at350Line).not.toContain("freehand_checkpoint");
+
+    writeSession("agy_400k", {
+      providerId: "antigravity-plus",
+      modelContextWindow: 1_048_576,
+      effectiveCeilingTokens: 512_000,
+      usedTokens: 400_000,
+      cachedInputTokens: 380_000,
+      checkpointCount: 0,
+      meterStepInterval: 5,
+      checkpointThreshold: "400k",
+    });
+    const at400 = runHook(hookPath, { conversationId: "agy_400k", invocationNum: 2 });
+    const at400Line = (at400.injectSteps as Array<{ systemMessage: { systemMessage: string } }>)[0]!
+      .systemMessage.systemMessage;
+    expect(at400Line).toContain("call freehand_checkpoint at next clean boundary");
+
+    writeSession("agy_400k", {
+      providerId: "antigravity-plus",
+      modelContextWindow: 1_048_576,
+      effectiveCeilingTokens: 512_000,
+      usedTokens: 465_000,
+      cachedInputTokens: 440_000,
+      checkpointCount: 0,
+      meterStepInterval: 5,
+      checkpointThreshold: "400k",
+    });
+    const at465 = runHook(hookPath, { conversationId: "agy_400k", invocationNum: 3 });
+    const at465Line = (at465.injectSteps as Array<{ systemMessage: { systemMessage: string } }>)[0]!
+      .systemMessage.systemMessage;
+    expect(at465Line).toContain("nearing auto-compact — call freehand_checkpoint before new work");
+
+    // 2. "400k" on 1M Claude (967k ceiling): fires at 400k (41%) and uses "past checkpoint target" at 485k (50%)
+    writeSession("cc_400k", {
+      providerId: "claude-code",
+      modelContextWindow: 1_000_000,
+      effectiveCeilingTokens: 967_000,
+      usedTokens: 485_000,
+      cachedInputTokens: 450_000,
+      checkpointCount: 0,
+      meterStepInterval: 1,
+      checkpointThreshold: "400k",
+    });
+    const ccOut = runHook(hookPath, {
+      session_id: "cc_400k",
+      transcript_path: null,
+      tool_response: "ok",
+    });
+    const ccLine = (ccOut.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(ccLine).toContain("past checkpoint target — call freehand_checkpoint before new work");
+
+    // 3. "400k" on smaller 258.4k Codex window: clamps safely to 85% (219.6k) so smaller windows stay protected
+    writeSession("codex_clamped", {
+      providerId: "codex",
+      modelContextWindow: 258_400,
+      effectiveCeilingTokens: 258_400,
+      usedTokens: 222_000, // 86%
+      cachedInputTokens: 200_000,
+      checkpointCount: 0,
+      meterStepInterval: 1,
+      checkpointThreshold: "400k",
+    });
+    const codexOut = runHook(hookPath, {
+      session_id: "codex_clamped",
+      transcript_path: null,
+      tool_response: "ok",
+    });
+    const codexLine = (codexOut.hookSpecificOutput as { additionalContext: string }).additionalContext;
+    expect(codexLine).toContain("call freehand_checkpoint at next clean boundary");
+
+    // 4. "off" disables cues even at 90%
+    writeSession("agy_off", {
+      providerId: "antigravity-plus",
+      modelContextWindow: 1_048_576,
+      effectiveCeilingTokens: 512_000,
+      usedTokens: 460_000,
+      cachedInputTokens: 440_000,
+      checkpointCount: 0,
+      meterStepInterval: 1,
+      checkpointThreshold: "off",
+    });
+    const offOut = runHook(hookPath, { conversationId: "agy_off", invocationNum: 1 });
+    const offLine = (offOut.injectSteps as Array<{ systemMessage: { systemMessage: string } }>)[0]!
+      .systemMessage.systemMessage;
+    expect(offLine).toContain("(90%, 1.05M max)");
+    expect(offLine).not.toContain("freehand_checkpoint");
+  });
+
   it("handles claude-code PostToolUse with deterministic parallel-batch deduplication", () => {
     writeSession("cc_sess_1", {
       providerId: "claude-code",
@@ -953,6 +1057,28 @@ process.stdout.write(
         elapsedMs: 90_000,
         canCheckpoint: false,
       },
+      {
+        key: "parity_token_target_urgent",
+        usedTokens: 485_000,
+        effectiveCeilingTokens: 967_000,
+        modelContextWindow: 1_000_000,
+        cachedInputTokens: 450_000,
+        checkpointCount: 0,
+        elapsedMs: 45_000,
+        canCheckpoint: true,
+        checkpointThreshold: "400k",
+      },
+      {
+        key: "parity_threshold_off",
+        usedTokens: 460_000,
+        effectiveCeilingTokens: 512_000,
+        modelContextWindow: 1_048_576,
+        cachedInputTokens: 440_000,
+        checkpointCount: 0,
+        elapsedMs: 45_000,
+        canCheckpoint: true,
+        checkpointThreshold: "off",
+      },
     ];
 
     const driverLines: string[] = [
@@ -963,6 +1089,8 @@ process.stdout.write(
     for (const c of cases) {
       const turnStartedAtMs = c.elapsedMs > 0 ? Date.now() - c.elapsedMs : 0;
       const canCheckpoint = "canCheckpoint" in c ? c.canCheckpoint : true;
+      const checkpointThreshold =
+        "checkpointThreshold" in c ? c.checkpointThreshold : undefined;
       writeSession(c.key, {
         providerId: "antigravity-plus",
         usedTokens: c.usedTokens,
@@ -973,6 +1101,7 @@ process.stdout.write(
         turnStartedAtMs,
         meterStepInterval: 1,
         canCheckpoint,
+        ...(checkpointThreshold !== undefined ? { checkpointThreshold } : {}),
       });
 
       const hookOut = runHook(hookPath, {
@@ -992,6 +1121,7 @@ process.stdout.write(
         checkpointCount: c.checkpointCount,
         elapsedMs: c.elapsedMs,
         canCheckpoint,
+        ...(checkpointThreshold !== undefined ? { checkpointThreshold } : {}),
       });
       expect(hookLine).toBe(expected);
 
@@ -1007,6 +1137,7 @@ process.stdout.write(
         turnStartedAtMs,
         meterStepInterval: 1,
         canCheckpoint,
+        ...(checkpointThreshold !== undefined ? { checkpointThreshold } : {}),
       });
 
       driverLines.push(`{
@@ -1042,6 +1173,8 @@ process.stdout.write(
 
     for (const c of cases) {
       const canCheckpoint = "canCheckpoint" in c ? c.canCheckpoint : true;
+      const checkpointThreshold =
+        "checkpointThreshold" in c ? c.checkpointThreshold : undefined;
       const expected = formatMeterLine({
         step: 1,
         usedTokens: c.usedTokens,
@@ -1051,6 +1184,7 @@ process.stdout.write(
         checkpointCount: c.checkpointCount,
         elapsedMs: c.elapsedMs,
         canCheckpoint,
+        ...(checkpointThreshold !== undefined ? { checkpointThreshold } : {}),
       });
       expect(piResults[c.key]).toBe(expected);
     }

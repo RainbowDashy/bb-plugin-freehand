@@ -9,6 +9,7 @@ import {
 import type Database from "better-sqlite3";
 import { z } from "zod";
 import {
+  DEFAULT_CHECKPOINT_THRESHOLD,
   appRpcContract,
   computeCachePercent,
   computeEffectiveCeilingTokens,
@@ -16,6 +17,7 @@ import {
   formatContextSummary,
   formatMeterLine,
   hostContract,
+  parseCheckpointThreshold,
   type CheckpointSummary,
   type SessionSnapshot,
   type SessionToolsState,
@@ -146,6 +148,7 @@ interface FreehandSettings {
   enabledByDefault: boolean;
   passiveMeterHooks: boolean;
   meterStepInterval: number;
+  checkpointThreshold: string;
   maxAutoCheckpoints: number;
   allowSmallModels: boolean;
 }
@@ -309,6 +312,18 @@ export default async function plugin(bb: BbPluginApi) {
       label: "Meter step interval",
       experimental_schema: z.number().int().min(1).max(50),
       default: 5,
+    },
+    checkpointThreshold: {
+      type: "string",
+      label: "Checkpoint cue threshold",
+      description: 'Percentage of auto-compact ceiling ("65%"), token target ("400k"), or "off".',
+      experimental_schema: z
+        .string()
+        .refine(
+          (val) => parseCheckpointThreshold(val) !== null,
+          'Use a percentage like "65%" (10%-95%), a token count like "400k" (10k-10M), or "off".',
+        ),
+      default: DEFAULT_CHECKPOINT_THRESHOLD,
     },
     maxAutoCheckpoints: {
       type: "number",
@@ -915,7 +930,25 @@ export default async function plugin(bb: BbPluginApi) {
       updatedAtMs: Date.now(),
       meterStepInterval: currentSettings.meterStepInterval,
       canCheckpoint: canCheckpointForState(state),
+      checkpointThreshold: currentSettings.checkpointThreshold,
     };
+  }
+
+  async function refreshRecentHostSessions(): Promise<void> {
+    if (isBlackholeRunning || !currentSettings.passiveMeterHooks) return;
+    const cutoff = Date.now() - 24 * 3600 * 1000;
+    const rows = db
+      .prepare(
+        `SELECT * FROM thread_state
+         WHERE enabled = 1
+           AND host_id IS NOT NULL
+           AND root_provider_thread_id IS NOT NULL
+           AND updated_at_ms >= ?
+         ORDER BY updated_at_ms DESC
+         LIMIT 50`,
+      )
+      .all(cutoff) as ThreadStateRow[];
+    await Promise.allSettled(rows.map((row) => syncHostSession(row)));
   }
 
   async function syncHostSession(state: ThreadStateRow): Promise<void> {
@@ -2047,6 +2080,7 @@ export default async function plugin(bb: BbPluginApi) {
           elapsedMs:
             state.turn_started_at_ms > 0 ? Date.now() - state.turn_started_at_ms : 0,
           canCheckpoint: canCheckpointForState(state),
+          checkpointThreshold: currentSettings.checkpointThreshold,
         });
         meterSuffix = `\n\n${meter}`;
       }
@@ -2137,6 +2171,7 @@ export default async function plugin(bb: BbPluginApi) {
 
     const instructions = buildConfiguredInstructions({
       includeContract: true,
+      checkpointThreshold: currentSettings.checkpointThreshold,
       activeMemory: state.active_memory === 1,
       checkpointCount: state.checkpoint_count,
       pinned: state.pinned,
@@ -2658,6 +2693,7 @@ export default async function plugin(bb: BbPluginApi) {
                     isBlackholeRunning,
                     passiveMeterHooks: currentSettings.passiveMeterHooks,
                     meterStepInterval: currentSettings.meterStepInterval,
+                    checkpointThreshold: currentSettings.checkpointThreshold,
                     thread: threadState,
                     hosts: hostHooks,
                   },
@@ -2673,7 +2709,9 @@ export default async function plugin(bb: BbPluginApi) {
                 "Status: PAUSED (Blackhole plugin is enabled; disable Blackhole to activate FreeHand)",
               );
             } else {
-              lines.push("Status: active");
+              lines.push(
+                `Status: active | cue threshold: ${currentSettings.checkpointThreshold}`,
+              );
             }
 
             if (threadState) {
@@ -2903,6 +2941,12 @@ export default async function plugin(bb: BbPluginApi) {
             `Failed to reconcile hooks on settings change: ${err instanceof Error ? err.message : String(err)}`,
           );
         });
+      }
+      if (
+        next.checkpointThreshold !== prev.checkpointThreshold ||
+        next.meterStepInterval !== prev.meterStepInterval
+      ) {
+        void refreshRecentHostSessions();
       }
       bb.rpc.experimental_invalidate(["freehand:global"]);
     });

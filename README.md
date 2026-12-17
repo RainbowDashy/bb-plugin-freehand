@@ -25,7 +25,7 @@ Every 5 model steps (or right after a tool dumps 20k+ tokens of output), a local
 [meter] step 10 | ctx 163.5k / 512k auto-compact (32%, 1.05M max) | cached 96% | CP #1 | 6.4m
 ```
 
-When a CLI auto-compacts below the model's full window, the meter shows that ceiling and percentage directly: `autoCompactAtTokens` from BB on Claude Code, the 512k server ceiling on Antigravity, live `getContextBreakdown().thresholdTokens` on OMP, `settings.json` `compaction.reserveTokens` on Pi, and `model_auto_compact_token_limit` from `config.toml` on Codex when set. Once usage crosses 65% and 80% of that ceiling on checkpoint-capable threads, `[meter]` appends a short cue reminding the agent to checkpoint at the next clean boundary.
+When a CLI auto-compacts below the model's full window, the meter shows that ceiling and percentage directly: `autoCompactAtTokens` from BB on Claude Code, the 512k server ceiling on Antigravity, live `getContextBreakdown().thresholdTokens` on OMP, `settings.json` `compaction.reserveTokens` on Pi, and `model_auto_compact_token_limit` from `config.toml` on Codex when set. Once usage crosses your configured `checkpointThreshold` (default `65%`, or a token count like `400k`) on checkpoint-capable threads, `[meter]` appends a short cue reminding the agent to checkpoint at the next clean boundary.
 
 Appending at the tail keeps the prompt prefix cache intact, adds no chat bubbles to your BB timeline, and does nothing when you run `agy`, `claude`, `codex`, `pi`, or `omp` in a terminal outside BB.
 
@@ -73,6 +73,7 @@ Configure in `Settings -> Installed plugins -> FreeHand Memory` or with `bb plug
 | `enabledByDefault` | `true` | Enable FreeHand on new main threads unless turned off per thread. |
 | `passiveMeterHooks` | `true` | Keep `agy`, `claude-code`, `codex`, `pi`, and `omp` meter hooks/extensions installed on connected hosts. |
 | `meterStepInterval` | `5` | Steps between `[meter]` updates (`1` to `50`; `1` emits every step). |
+| `checkpointThreshold` | `"65%"` | When to cue `freehand_checkpoint`: a percentage of the auto-compact ceiling (`"65%"`, 10%–95%), a token target (`"400k"`, auto-clamped on smaller windows), or `"off"`. |
 | `maxAutoCheckpoints` | `3` | Unattended `next_step` checkpoint hops allowed before pausing for you. |
 | `allowSmallModels` | `false` | Also expose `freehand_checkpoint` to smaller fast models (`haiku`, `flash`, `mini`, `luna`). |
 

@@ -15,6 +15,7 @@ import { z } from "zod";
 import {
   appRpcContract,
   computeEffectiveCeilingTokens,
+  parseCheckpointThreshold,
   threadInspectorStateSchema,
   type ThreadInspectorState,
 } from "../src/contract.js";
@@ -315,8 +316,8 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
     expect(frontierCfg.instructions).toContain("freehand_recall({ query, offset? })");
     expect(frontierCfg.instructions).toContain("next_step");
     expect(frontierCfg.instructions).toContain("auto-compaction");
-    expect(frontierCfg.instructions).toContain("~60%");
-    expect(frontierCfg.instructions).toContain("~75%");
+    expect(frontierCfg.instructions).toContain("~65%");
+    expect(frontierCfg.instructions).toContain("~80%");
 
     // Small models get recall only by default
     for (const model of ["claude-haiku-4-5", "gemini-2.5-flash", "gpt-4o-mini", "luna-fast"]) {
@@ -1824,5 +1825,67 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
       await harness.behavior.callRpc("getThreadState", { threadId: "thr_small" }),
     );
     expect(smallState.sessionToolsState).toBe("read_only");
+  });
+
+  it("parses checkpointThreshold (% / token count / off) and syncs contract, host snapshots, and CLI status", async () => {
+    expect(parseCheckpointThreshold("65%")).toEqual({ kind: "percent", percent: 65 });
+    expect(parseCheckpointThreshold("400k")).toEqual({ kind: "tokens", tokens: 400_000 });
+    expect(parseCheckpointThreshold("0.4M")).toEqual({ kind: "tokens", tokens: 400_000 });
+    expect(parseCheckpointThreshold("400_000")).toEqual({ kind: "tokens", tokens: 400_000 });
+    expect(parseCheckpointThreshold("off")).toEqual({ kind: "off" });
+    expect(parseCheckpointThreshold("65")).toBeNull();
+    expect(parseCheckpointThreshold("5%")).toBeNull();
+    expect(parseCheckpointThreshold("100%")).toBeNull();
+    expect(parseCheckpointThreshold("5k")).toBeNull();
+    expect(parseCheckpointThreshold("invalid")).toBeNull();
+
+    // Token-count threshold ("400k")
+    const tokSrv = await setupServer({ settings: { checkpointThreshold: "400k" } });
+    disposers.push(() => tokSrv.harness.lifecycle.dispose());
+    const tokCfg = await tokSrv.harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: { id: "thr_tok", title: "Tok", parentThreadId: null, sourceThreadId: null },
+        provider: { id: "antigravity-plus", model: "gemini-4-neon" },
+      }),
+    );
+    expect(tokCfg.instructions).toContain("Past ~400k tokens");
+    expect(tokCfg.instructions).toContain("past ~480k tokens");
+
+    tokSrv.env.pushEvent("thr_tok", {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_tok" },
+    } as never);
+    await tokSrv.harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_tok",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: tokSrv.env.nextSeq - 1,
+    });
+    const tokWrite = [...tokSrv.env.hostCalls]
+      .reverse()
+      .find((c) => c.method === "writeSession");
+    expect(tokWrite?.input).toMatchObject({
+      providerThreadId: "prov_tok",
+      session: { checkpointThreshold: "400k" },
+    });
+
+    const tokStatus = await tokSrv.harness.behavior.runCli(["status", "thr_tok"]);
+    expect(tokStatus.stdout).toContain("cue threshold: 400k");
+
+    // Disabled cues ("off")
+    const offSrv = await setupServer({ settings: { checkpointThreshold: "off" } });
+    disposers.push(() => offSrv.harness.lifecycle.dispose());
+    const offCfg = await offSrv.harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: { id: "thr_off", title: "Off", parentThreadId: null, sourceThreadId: null },
+        provider: { id: "antigravity-plus", model: "gemini-4-neon" },
+      }),
+    );
+    expect(offCfg.instructions).toContain("freehand_checkpoint({ brief, pinned?, next_step?, force? })");
+    expect(offCfg.instructions).not.toContain("Past ~");
   });
 });

@@ -1,16 +1,48 @@
 import type Database from "better-sqlite3";
+import {
+  DEFAULT_CHECKPOINT_THRESHOLD,
+  METER_SOFT_CUE_PERCENT,
+  formatCompactTokens,
+  parseCheckpointThreshold,
+} from "./contract.js";
 import { getTouchedFilesSummary, type RecallEntryRow } from "./recall.js";
 
 export const MAX_INSTRUCTIONS_BYTES = 16 * 1024;
 export const MAX_LAST_REPLY_CHARS = 2_000;
 
-export const STANDING_CONTRACT_LINES = [
-  "## FreeHand Context & Working Memory",
-  "- `[meter]` lines report live context occupancy against this CLI's auto-compact ceiling, cache hit share, checkpoint count, and elapsed turn time.",
-  "- Proactively call `freehand_checkpoint({ brief, pinned?, next_step?, force? })` to reset into a fresh session with your own working memory instead of letting CLI auto-compaction hit mid-task. Below ~50% of the auto-compact ceiling, keep the warm prompt cache unless you just finished a noisy dead-end or log-dump phase. Past ~60%, checkpoint at the next clean phase boundary (after exploration/debugging, before implementation, or between milestones); past ~75%, checkpoint before starting new multi-step work.",
-  "- `freehand_checkpoint` saves `brief` (current state, key decisions, exact paths/symbols, dead ends) and sticky `pinned` invariants (goal & hard user constraints; omit to keep prior). Pass `next_step` to auto-continue in the fresh session, or omit it to wait for the user, then end your turn with a short status line and no further tool calls.",
-  "- Call `freehand_recall({ query, offset? })` after a reset to inspect pre-checkpoint history verbatim (`#seq`, `#A..B`, `checkpoint[:K]`, `mode:touched [path]`, `mode:diff <terms>`, `/regex/`, or FTS terms).",
-].join("\n");
+export function buildStandingContract(
+  checkpointThreshold: string = DEFAULT_CHECKPOINT_THRESHOLD,
+): string {
+  const parsed =
+    parseCheckpointThreshold(checkpointThreshold) ?? {
+      kind: "percent" as const,
+      percent: METER_SOFT_CUE_PERCENT,
+    };
+
+  let policyLine: string;
+  if (parsed.kind === "off") {
+    policyLine =
+      "- Call `freehand_checkpoint({ brief, pinned?, next_step?, force? })` at clean phase boundaries to drop stale context and stay ahead of CLI auto-compaction when shedding dead context outweighs resetting the warm prompt cache.";
+  } else if (parsed.kind === "tokens") {
+    const softLabel = formatCompactTokens(parsed.tokens);
+    const urgentLabel = formatCompactTokens(Math.round(parsed.tokens * 1.2));
+    policyLine = `- Proactively call \`freehand_checkpoint({ brief, pinned?, next_step?, force? })\` to reset into a fresh session with your own working memory instead of letting CLI auto-compaction hit mid-task. Keep the warm prompt cache while well below ${softLabel} tokens unless you just finished a noisy dead-end or log-dump phase. Past ~${softLabel} tokens (or ~85% of the auto-compact ceiling on smaller models), checkpoint at the next clean phase boundary (after exploration/debugging, before implementation, or between milestones); past ~${urgentLabel} tokens (or ~90% of the ceiling), checkpoint before starting new multi-step work.`;
+  } else {
+    const keepCachePct = Math.max(10, parsed.percent - 15);
+    const urgentPct = Math.max(parsed.percent, Math.min(92, parsed.percent + 15));
+    policyLine = `- Proactively call \`freehand_checkpoint({ brief, pinned?, next_step?, force? })\` to reset into a fresh session with your own working memory instead of letting CLI auto-compaction hit mid-task. Below ~${keepCachePct}% of the auto-compact ceiling, keep the warm prompt cache unless you just finished a noisy dead-end or log-dump phase. Past ~${parsed.percent}%, checkpoint at the next clean phase boundary (after exploration/debugging, before implementation, or between milestones); past ~${urgentPct}%, checkpoint before starting new multi-step work.`;
+  }
+
+  return [
+    "## FreeHand Context & Working Memory",
+    "- `[meter]` lines report live context occupancy against this CLI's auto-compact ceiling, cache hit share, checkpoint count, and elapsed turn time.",
+    policyLine,
+    "- `freehand_checkpoint` saves `brief` (current state, key decisions, exact paths/symbols, dead ends) and sticky `pinned` invariants (goal & hard user constraints; omit to keep prior). Pass `next_step` to auto-continue in the fresh session, or omit it to wait for the user, then end your turn with a short status line and no further tool calls.",
+    "- Call `freehand_recall({ query, offset? })` after a reset to inspect pre-checkpoint history verbatim (`#seq`, `#A..B`, `checkpoint[:K]`, `mode:touched [path]`, `mode:diff <terms>`, `/regex/`, or FTS terms).",
+  ].join("\n");
+}
+
+export const STANDING_CONTRACT_LINES = buildStandingContract();
 
 export interface CarriedBackgroundCommand {
   description: string;
@@ -193,6 +225,7 @@ function truncateUtf8Safe(text: string, maxBytes: number): string {
 
 export function buildConfiguredInstructions(params: {
   includeContract: boolean;
+  checkpointThreshold?: string;
   activeMemory: boolean;
   checkpointCount: number;
   pinned: string | null;
@@ -202,7 +235,7 @@ export function buildConfiguredInstructions(params: {
   const sections: string[] = [];
 
   if (params.includeContract) {
-    sections.push(STANDING_CONTRACT_LINES);
+    sections.push(buildStandingContract(params.checkpointThreshold));
   }
 
   if (params.activeMemory && params.checkpointCount >= 1) {
