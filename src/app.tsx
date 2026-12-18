@@ -185,6 +185,10 @@ function FreehandInspectorDialog({
   const enabledId = useId();
   const tabBaseId = useId();
   const detailScrollRef = useRef<HTMLDivElement | null>(null);
+  const tabRefs = useRef<Record<InspectorTab, HTMLButtonElement | null>>({
+    active: null,
+    history: null,
+  });
   const cpButtonRefs = useRef<Record<number, HTMLButtonElement | null>>({});
 
   const [activeTab, setActiveTab] = useState<InspectorTab>("active");
@@ -328,8 +332,7 @@ function FreehandInspectorDialog({
               ? "history"
               : "active";
       setActiveTab(nextTab);
-      const nextEl = document.getElementById(`${tabBaseId}-tab-${nextTab}`);
-      nextEl?.focus();
+      tabRefs.current[nextTab]?.focus();
     }
   }
 
@@ -502,7 +505,10 @@ function FreehandInspectorDialog({
           {hasNotices ? (
             <div className="flex flex-col gap-2 pb-3">
               {state.isBlackholeRunning ? (
-                <div className="rounded-md border border-border bg-muted/50 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+                <div
+                  role="status"
+                  className="rounded-md border border-border bg-muted/50 px-3 py-2 text-xs leading-relaxed text-muted-foreground"
+                >
                   FreeHand is paused because{" "}
                   <strong className="font-medium text-foreground">
                     Blackhole
@@ -560,6 +566,9 @@ function FreehandInspectorDialog({
             >
               <button
                 id={`${tabBaseId}-tab-active`}
+                ref={(node) => {
+                  tabRefs.current.active = node;
+                }}
                 type="button"
                 role="tab"
                 aria-selected={resolvedTab === "active"}
@@ -578,6 +587,9 @@ function FreehandInspectorDialog({
 
               <button
                 id={`${tabBaseId}-tab-history`}
+                ref={(node) => {
+                  tabRefs.current.history = node;
+                }}
                 type="button"
                 role="tab"
                 aria-selected={resolvedTab === "history"}
@@ -610,7 +622,7 @@ function FreehandInspectorDialog({
             {state.activeMemory ? (
               <div className="divide-y divide-border">
                 {state.pinned ? (
-                  <section className="pb-4 first:pt-0">
+                  <section className="py-4 first:pt-0 last:pb-0">
                     <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">
                       Pinned goal &amp; constraints
                     </h4>
@@ -632,7 +644,7 @@ function FreehandInspectorDialog({
                 ) : null}
 
                 {state.mechanicalFooter ? (
-                  <section className="pt-4 first:pt-0">
+                  <section className="py-4 first:pt-0 last:pb-0">
                     <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">
                       Mechanical ground truth
                     </h4>
@@ -674,7 +686,7 @@ function FreehandInspectorDialog({
           >
             <nav
               aria-label="Checkpoints"
-              className="flex shrink-0 flex-row gap-1 overflow-x-auto border-b border-border bg-muted/20 p-2 max-md:px-4 sm:w-56 sm:flex-col sm:overflow-x-hidden sm:overflow-y-auto sm:border-r sm:border-b-0"
+              className="flex shrink-0 flex-row gap-1 overflow-x-auto border-b border-border bg-muted/20 p-2 max-sm:px-4 sm:w-56 sm:flex-col sm:overflow-x-hidden sm:overflow-y-auto sm:border-r sm:border-b-0"
             >
               {orderedCheckpoints.map(({ cp, prev }, index) => {
                 const isSelected =
@@ -687,10 +699,11 @@ function FreehandInspectorDialog({
                       cpButtonRefs.current[cp.cpNumber] = node;
                     }}
                     type="button"
+                    tabIndex={isSelected ? 0 : -1}
                     aria-current={isSelected ? "true" : undefined}
                     onClick={() => setSelectedCpNumber(cp.cpNumber)}
                     onKeyDown={(event) => handleCheckpointKeyDown(event, index)}
-                    className={`group flex shrink-0 cursor-pointer touch-manipulation flex-col gap-0.5 rounded-md px-2.5 py-2 text-left transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring motion-reduce:transition-none max-sm:min-h-11 max-sm:justify-center sm:w-full ${
+                    className={`flex shrink-0 cursor-pointer touch-manipulation flex-col gap-0.5 rounded-md px-2.5 py-2 text-left transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring motion-reduce:transition-none max-sm:min-h-11 max-sm:justify-center sm:w-full ${
                       isSelected
                         ? "bg-muted text-foreground"
                         : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
@@ -716,7 +729,7 @@ function FreehandInspectorDialog({
                       </span>
                     </span>
                     {cpTime ? (
-                      <span className="hidden truncate text-[11px] tabular-nums text-muted-foreground/75 sm:block">
+                      <span className="hidden truncate text-[11px] tabular-nums text-muted-foreground sm:block">
                         {cpTime}
                       </span>
                     ) : null}
@@ -756,7 +769,7 @@ function FreehandInspectorDialog({
 
                   <div className="divide-y divide-border">
                     {resolvedSelected.cp.pinned ? (
-                      <section className="py-4">
+                      <section className="py-4 last:pb-0">
                         <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">
                           Pinned goal &amp; constraints
                         </h4>
@@ -766,7 +779,7 @@ function FreehandInspectorDialog({
                       </section>
                     ) : null}
 
-                    <section className="py-4">
+                    <section className="py-4 last:pb-0">
                       <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">
                         Working brief
                       </h4>
@@ -776,7 +789,7 @@ function FreehandInspectorDialog({
                     </section>
 
                     {resolvedSelected.cp.nextStep ? (
-                      <section className="py-4">
+                      <section className="py-4 last:pb-0">
                         <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">
                           Next step
                         </h4>
@@ -787,7 +800,7 @@ function FreehandInspectorDialog({
                     ) : null}
 
                     {resolvedSelected.cp.mechanicalFooter ? (
-                      <section className="pt-4">
+                      <section className="py-4 last:pb-0">
                         <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">
                           Mechanical ground truth
                         </h4>
