@@ -679,6 +679,7 @@ function FreehandInspectorDialog({
               {orderedCheckpoints.map(({ cp, prev }, index) => {
                 const isSelected =
                   resolvedSelected?.cp.cpNumber === cp.cpNumber;
+                const cpTime = formatCheckpointTime(cp.createdAtMs);
                 return (
                   <button
                     key={cp.cpNumber}
@@ -714,6 +715,11 @@ function FreehandInspectorDialog({
                         · #{cp.clearSeq}
                       </span>
                     </span>
+                    {cpTime ? (
+                      <span className="hidden truncate text-[11px] tabular-nums text-muted-foreground/75 sm:block">
+                        {cpTime}
+                      </span>
+                    ) : null}
                   </button>
                 );
               })}
