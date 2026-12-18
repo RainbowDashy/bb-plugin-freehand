@@ -19,26 +19,38 @@ export function buildStandingContract(
       tokens: DEFAULT_CHECKPOINT_TOKENS,
     };
 
-  let policyLine: string;
+  let whenLines: string[];
   if (parsed.kind === "off") {
-    policyLine =
-      "- Call `freehand_checkpoint({ brief, pinned?, next_step?, force? })` at clean phase boundaries to drop stale context and stay ahead of CLI auto-compaction when shedding dead context outweighs resetting the warm prompt cache.";
-  } else if (parsed.kind === "tokens") {
-    const softLabel = formatCompactTokens(parsed.tokens);
-    const urgentLabel = formatCompactTokens(Math.round(parsed.tokens * 1.2));
-    policyLine = `- Proactively call \`freehand_checkpoint({ brief, pinned?, next_step?, force? })\` to reset into a fresh session with your own working memory instead of letting CLI auto-compaction hit mid-task. Keep the warm prompt cache while well below ${softLabel} tokens unless you just finished a noisy dead-end or log-dump phase. Past ~${softLabel} tokens (or ~85% of the auto-compact ceiling on smaller models), checkpoint at the next clean phase boundary (after exploration/debugging, before implementation, or between milestones); past ~${urgentLabel} tokens (or ~90% of the ceiling), checkpoint before starting new multi-step work.`;
+    whenLines = [
+      "  - Keep the warm prompt cache unless shedding stale context (after a noisy dead-end or log dump) outweighs resetting it.",
+      "  - Skip checkpointing if this thread is finishing a one-shot task and will not continue.",
+    ];
   } else {
-    const keepCachePct = Math.max(10, parsed.percent - 15);
-    const urgentPct = Math.max(parsed.percent, Math.min(92, parsed.percent + 15));
-    policyLine = `- Proactively call \`freehand_checkpoint({ brief, pinned?, next_step?, force? })\` to reset into a fresh session with your own working memory instead of letting CLI auto-compaction hit mid-task. Below ~${keepCachePct}% of the auto-compact ceiling, keep the warm prompt cache unless you just finished a noisy dead-end or log-dump phase. Past ~${parsed.percent}%, checkpoint at the next clean phase boundary (after exploration/debugging, before implementation, or between milestones); past ~${urgentPct}%, checkpoint before starting new multi-step work.`;
+    const targetPhrase =
+      parsed.kind === "tokens"
+        ? `${formatCompactTokens(parsed.tokens)} tokens`
+        : `${parsed.percent}% of the auto-compact ceiling`;
+    const shortTarget =
+      parsed.kind === "tokens"
+        ? `${formatCompactTokens(parsed.tokens)} tokens`
+        : `${parsed.percent}%`;
+    whenLines = [
+      `  - Before \`[meter]\` cues a checkpoint (target ${targetPhrase}), keep the warm prompt cache unless you just finished a noisy dead-end or log dump.`,
+      `  - Once \`[meter]\` cues a checkpoint (or right before starting a large phase near ${shortTarget}), checkpoint at the next clean boundary, or immediately before new multi-step work if \`[meter]\` flags it urgent.`,
+      "  - Skip checkpointing if this thread is finishing a one-shot task and will not continue.",
+    ];
   }
 
   return [
-    "## FreeHand Context & Working Memory",
-    "- `[meter]` lines report live context occupancy against this CLI's auto-compact ceiling, cache hit share, checkpoint count, and elapsed turn time.",
-    policyLine,
-    "- `freehand_checkpoint` saves `brief` (current state, key decisions, exact paths/symbols, dead ends) and sticky `pinned` invariants (goal & hard user constraints; omit to keep prior). Pass `next_step` to auto-continue in the fresh session (reply with a short status line), or omit it to wait for the user (reply normally with your full answer); either way, make no further tool calls after staging—BB clears the session once your turn ends.",
-    "- Call `freehand_recall({ query, offset? })` after a reset to inspect pre-checkpoint history verbatim (`#seq`, `#A..B`, `checkpoint[:K]`, `mode:touched [path]`, `mode:diff <terms>`, `/regex/`, or FTS terms).",
+    "## FreeHand context & working memory",
+    "Use `freehand_checkpoint({ brief, pinned?, next_step?, force? })` to reset with your own working memory before CLI auto-compaction drops details mid-task.",
+    "",
+    "- **When to checkpoint:**",
+    ...whenLines,
+    "- **How to checkpoint:** Put current state, key decisions, exact paths/symbols, and dead ends in `brief`; put durable goals and hard constraints in `pinned` (omit `pinned` to keep prior). BB clears the session as soon as your turn ends, so finish all tool calls before staging and never call tools afterward:",
+    "  - Mid-task: pass `next_step` to auto-continue in the fresh session, and end with a one-line status update.",
+    "  - Waiting for the user: omit `next_step` and write your normal reply to the user.",
+    "- **After a reset:** Call `freehand_recall({ query, offset? })` for verbatim pre-checkpoint history (`#seq`, `#A..B`, `checkpoint[:K]`, `mode:touched [path]`, `mode:diff <terms>`, `/regex/`, or search terms).",
   ].join("\n");
 }
 

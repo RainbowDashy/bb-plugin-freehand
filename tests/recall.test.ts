@@ -539,10 +539,15 @@ describe("recall FTS5 store, sanitization, and footer compiler", () => {
     expect(overrideZero).not.toContain("(current session)");
     expect(overrideZero.indexOf("#310 [user]")).toBeLessThan(overrideZero.indexOf("#120 [assistant]"));
 
-    // Standing contract explicitly permits a full normal reply when omitting next_step.
+    // Standing contract encodes the decision procedure without redundant small-window percentages
+    // and distinguishes next_step vs wait-for-user replies.
     const contract = buildStandingContract("400k");
-    expect(contract).toContain("reply normally with your full answer");
-    expect(contract).toContain("reply with a short status line");
-    expect(contract).toContain("make no further tool calls after staging");
+    expect(contract).toContain("target 400k tokens");
+    expect(contract).not.toContain("85%");
+    expect(contract).not.toContain("480k");
+    expect(contract).toContain("Skip checkpointing if this thread is finishing a one-shot task");
+    expect(contract).toContain("write your normal reply to the user");
+    expect(contract).toContain("one-line status update");
+    expect(contract).toContain("never call tools afterward");
   });
 });

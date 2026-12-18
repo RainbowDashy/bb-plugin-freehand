@@ -311,13 +311,13 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
       "freehand_recall",
     ]);
     expect(frontierCfg.skills).toEqual(["freehand"]);
-    expect(frontierCfg.instructions).toContain("FreeHand Context & Working Memory");
+    expect(frontierCfg.instructions).toContain("FreeHand context & working memory");
     expect(frontierCfg.instructions).toContain("freehand_checkpoint({ brief, pinned?, next_step?, force? })");
     expect(frontierCfg.instructions).toContain("freehand_recall({ query, offset? })");
     expect(frontierCfg.instructions).toContain("next_step");
     expect(frontierCfg.instructions).toContain("auto-compaction");
-    expect(frontierCfg.instructions).toContain("Past ~400k tokens");
-    expect(frontierCfg.instructions).toContain("past ~480k tokens");
+    expect(frontierCfg.instructions).toContain("target 400k tokens");
+    expect(frontierCfg.instructions).not.toContain("85%");
 
     // Small models get recall only by default
     for (const model of ["claude-haiku-4-5", "gemini-2.5-flash", "gpt-4o-mini", "luna-fast"]) {
@@ -1848,8 +1848,8 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
         provider: { id: "antigravity-plus", model: "gemini-4-neon" },
       }),
     );
-    expect(pctCfg.instructions).toContain("~65%");
-    expect(pctCfg.instructions).toContain("~80%");
+    expect(pctCfg.instructions).toContain("target 65% of the auto-compact ceiling");
+    expect(pctCfg.instructions).toContain("near 65%");
 
     // Token-count threshold ("400k")
     const tokSrv = await setupServer({ settings: { checkpointThreshold: "400k" } });
@@ -1860,8 +1860,10 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
         provider: { id: "antigravity-plus", model: "gemini-4-neon" },
       }),
     );
-    expect(tokCfg.instructions).toContain("Past ~400k tokens");
-    expect(tokCfg.instructions).toContain("past ~480k tokens");
+    expect(tokCfg.instructions).toContain("target 400k tokens");
+    expect(tokCfg.instructions).toContain("near 400k tokens");
+    expect(tokCfg.instructions).not.toContain("85%");
+    expect(tokCfg.instructions).not.toContain("480k");
 
     tokSrv.env.pushEvent("thr_tok", {
       scope: { kind: "thread" },
@@ -1898,7 +1900,8 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
       }),
     );
     expect(offCfg.instructions).toContain("freehand_checkpoint({ brief, pinned?, next_step?, force? })");
-    expect(offCfg.instructions).not.toContain("Past ~");
+    expect(offCfg.instructions).not.toContain("target ");
+    expect(offCfg.instructions).not.toContain("[meter] cues a checkpoint");
   });
 
   it("differentiates next_step vs wait-for-user checkpoint staging responses and ranks archived recall hits first", async () => {
