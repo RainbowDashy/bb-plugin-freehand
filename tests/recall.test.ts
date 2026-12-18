@@ -2,6 +2,7 @@ import Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   buildConfiguredInstructions,
+  buildStandingContract,
   compileMechanicalFooter,
   MAX_INSTRUCTIONS_BYTES,
 } from "../src/footer.js";
@@ -410,5 +411,138 @@ describe("recall FTS5 store, sanitization, and footer compiler", () => {
     indexThreadEvents(db, [hiddenOnlyEvent, mixedEvent]);
     expect(runRecallQuery(db, "thr_vis", "FreeHand working-memory")).toContain("No recall matches");
     expect(runRecallQuery(db, "thr_vis", "Visible user request")).toContain("#11");
+  });
+
+  it("prioritizes pre-clear archived matches ahead of current-session hits and labels current-session results", () => {
+    // Reproduces the real-world pattern where a user quotes a phrase from before a checkpoint:
+    // the short current-session user message has higher raw BM25 term density than the long
+    // archived assistant reply, yet the archived reply must rank first.
+    const filler = "background architecture discussion about OAuth token rotation and transport retries ".repeat(
+      40,
+    );
+    insertRecallEntries(db, [
+      {
+        threadId: "thr_rank",
+        seq: 120,
+        createdAtMs: 1_000,
+        kind: "assistant",
+        toolName: null,
+        touchedPaths: [],
+        title: "Assistant reply",
+        body: `${filler}Four daily actions trigger re-consent at the 1h mark.${filler}`,
+      },
+      {
+        threadId: "thr_rank",
+        seq: 125,
+        createdAtMs: 1_500,
+        kind: "diff",
+        toolName: "fileChange",
+        touchedPaths: ["src/oauth.go"],
+        title: "File change: src/oauth.go",
+        body: `${filler}+// RefreshTokenReuseInterval grace window\n${filler}`,
+      },
+      {
+        threadId: "thr_rank",
+        seq: 310,
+        createdAtMs: 3_000,
+        kind: "user",
+        toolName: null,
+        touchedPaths: [],
+        title: "User message",
+        body: "> Four daily actions trigger re-consent — are you sure?",
+      },
+      {
+        threadId: "thr_rank",
+        seq: 320,
+        createdAtMs: 3_500,
+        kind: "diff",
+        toolName: "fileChange",
+        touchedPaths: ["src/oauth.go"],
+        title: "File change: src/oauth.go",
+        body: "+RefreshTokenReuseInterval = 10",
+      },
+    ]);
+
+    // Without a clear boundary (archiveCutoffSeq = 0), raw BM25 favors the shorter #310 over #120,
+    // and no current-session labels appear.
+    const noClear = runRecallQuery(db, "thr_rank", "Four daily actions trigger re-consent");
+    expect(noClear).not.toContain("(current session)");
+    expect(noClear.indexOf("#310 [user]")).toBeGreaterThan(-1);
+    expect(noClear.indexOf("#120 [assistant]")).toBeGreaterThan(noClear.indexOf("#310 [user]"));
+
+    // Explicit archiveCutoffSeq = 120 verifies exact boundary (seq === cutoff stays archived/unlabeled)
+    // and ranks archived #120 before shorter current-session #310.
+    const bm25 = runRecallQuery(db, "thr_rank", "Four daily actions trigger re-consent", 0, RECALL_MAX_CHARS, {
+      archiveCutoffSeq: 120,
+    });
+    const idx120 = bm25.indexOf("#120 [assistant] Assistant reply\n");
+    const idx310 = bm25.indexOf("#310 [user] User message (current session)");
+    expect(idx120).toBeGreaterThan(-1);
+    expect(idx310).toBeGreaterThan(idx120);
+
+    // Offset paging cleanly steps across the archived -> current-session boundary.
+    const bm25Page2 = runRecallQuery(
+      db,
+      "thr_rank",
+      "Four daily actions trigger re-consent",
+      1,
+      RECALL_MAX_CHARS,
+      { archiveCutoffSeq: 120 },
+    );
+    expect(bm25Page2).not.toContain("#120 [assistant]");
+    expect(bm25Page2).toContain("#310 [user] User message (current session)");
+
+    // mode:diff <terms> also ranks archived diff #125 ahead of denser current-session diff #320,
+    // and bare mode:diff tags post-clear diffs with (current session).
+    const diffRes = runRecallQuery(db, "thr_rank", "mode:diff RefreshTokenReuseInterval", 0, RECALL_MAX_CHARS, {
+      archiveCutoffSeq: 200,
+    });
+    const idx125 = diffRes.indexOf("#125 [diff] File change: src/oauth.go\n");
+    const idx320 = diffRes.indexOf("#320 [diff] File change: src/oauth.go (current session)");
+    expect(idx125).toBeGreaterThan(-1);
+    expect(idx320).toBeGreaterThan(idx125);
+
+    const bareDiff = runRecallQuery(db, "thr_rank", "mode:diff", 0, RECALL_MAX_CHARS, {
+      archiveCutoffSeq: 200,
+    });
+    expect(bareDiff).toContain("#320 [diff] File change: src/oauth.go (current session)");
+    expect(bareDiff).toContain("#125 [diff] File change: src/oauth.go\n");
+
+    // /regex/ preserves archived-first order and marks post-clear hits as (current session).
+    const regexRes = runRecallQuery(db, "thr_rank", "/Four daily actions/", 0, RECALL_MAX_CHARS, {
+      archiveCutoffSeq: 200,
+    });
+    expect(regexRes.indexOf("#120")).toBeGreaterThan(-1);
+    expect(regexRes.indexOf("#310 [user] User message (current session)")).toBeGreaterThan(
+      regexRes.indexOf("#120"),
+    );
+
+    // Automatic lookup from thread_state.applied_at_clear_seq when options is omitted,
+    // and explicit { archiveCutoffSeq: 0 } overrides the DB cutoff.
+    db.prepare(
+      `INSERT INTO thread_state (thread_id, project_id, applied_at_clear_seq, updated_at_ms)
+       VALUES (?, ?, ?, ?)`,
+    ).run("thr_rank", "proj_1", 200, 4_000);
+    const autoCutoff = runRecallQuery(db, "thr_rank", "Four daily actions trigger re-consent");
+    expect(autoCutoff.indexOf("#120 [assistant]")).toBeGreaterThan(-1);
+    expect(autoCutoff.indexOf("#310 [user] User message (current session)")).toBeGreaterThan(
+      autoCutoff.indexOf("#120 [assistant]"),
+    );
+    const overrideZero = runRecallQuery(
+      db,
+      "thr_rank",
+      "Four daily actions trigger re-consent",
+      0,
+      RECALL_MAX_CHARS,
+      { archiveCutoffSeq: 0 },
+    );
+    expect(overrideZero).not.toContain("(current session)");
+    expect(overrideZero.indexOf("#310 [user]")).toBeLessThan(overrideZero.indexOf("#120 [assistant]"));
+
+    // Standing contract explicitly permits a full normal reply when omitting next_step.
+    const contract = buildStandingContract("400k");
+    expect(contract).toContain("reply normally with your full answer");
+    expect(contract).toContain("reply with a short status line");
+    expect(contract).toContain("make no further tool calls after staging");
   });
 });

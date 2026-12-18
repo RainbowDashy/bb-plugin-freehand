@@ -9,7 +9,7 @@ FreeHand gives threads live mid-turn token, auto-compact ceiling, and cache usag
 
 ## Agent tools
 
-- `freehand_checkpoint({ brief, pinned?, next_step?, force? })`: Stage working memory to carry into a fresh session. After staging, finish the turn with a short status line and make no further tool calls; BB clears the live session once the turn goes idle. Omit `next_step` to wait for the user, or supply `next_step` to auto-start the next phase (requires at least 20,000 tokens or 4 tool calls since the last clear, capped at `maxAutoCheckpoints` unattended hops). Active background commands (`local_bash`, e.g. dev servers) carry over into the mechanical footer automatically; live background subagents refuse by default unless `force: true` is passed to abort them.
+- `freehand_checkpoint({ brief, pinned?, next_step?, force? })`: Stage working memory to carry into a fresh session. Pass `next_step` to auto-start the next phase (reply with a short status line; requires at least 20,000 tokens or 4 tool calls since the last clear, capped at `maxAutoCheckpoints` unattended hops), or omit `next_step` to wait for the user (reply normally with your full answer to the user). Either way, make no further tool calls after staging; BB clears the live session once the turn goes idle. Active background commands (`local_bash`, e.g. dev servers) carry over into the mechanical footer automatically; live background subagents refuse by default unless `force: true` is passed to abort them.
 - `freehand_recall({ query, offset? })`: Search or inspect pre-checkpoint history verbatim.
   - `#142` or `#140..150`: read exact event sequence(s).
   - `checkpoint` or `checkpoint:2`: list checkpoints or read Checkpoint #2 in full.

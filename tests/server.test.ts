@@ -1900,4 +1900,141 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
     expect(offCfg.instructions).toContain("freehand_checkpoint({ brief, pinned?, next_step?, force? })");
     expect(offCfg.instructions).not.toContain("Past ~");
   });
+
+  it("differentiates next_step vs wait-for-user checkpoint staging responses and ranks archived recall hits first", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    const longPadding = "detailed semantic type classifier analysis across vendors ".repeat(40);
+    env.pushEvent("thr_qa_cp", {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_qa_1" },
+    } as never);
+    env.pushEvent("thr_qa_cp", {
+      scope: { kind: "thread" },
+      type: "thread/contextWindowUsage/updated",
+      data: {
+        providerThreadId: "prov_qa_1",
+        contextWindowUsage: {
+          usedTokens: 410_000,
+          modelContextWindow: 1_048_576,
+          estimated: false,
+        },
+      },
+    } as never);
+    env.pushEvent("thr_qa_cp", {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "item/completed",
+      data: {
+        providerThreadId: "prov_qa_1",
+        item: {
+          type: "agentMessage",
+          id: "m_archived",
+          text: `${longPadding}Column grammar parses prefix modifiers and head nouns.${longPadding}`,
+        },
+      },
+    } as never);
+
+    // 1. Omitting next_step tells the agent it may finish its full normal response to the user.
+    const yieldRes = await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { pinned: "Design semantic classifier", brief: "Completed Q&A round 1." },
+      { threadId: "thr_qa_cp", projectId: "proj_1" },
+    );
+    expect(String(yieldRes)).toContain("Checkpoint #1 staged.");
+    expect(String(yieldRes)).toContain("Finish your response to the user normally");
+    expect(String(yieldRes)).not.toContain("short status line");
+
+    // Commit CP #1 via idle clear.
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_qa_cp",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      lastAssistantText: "Full design answer for the user.",
+    });
+
+    // 2. Post-clear turn: user quotes the archived phrase verbatim (short message -> denser BM25).
+    env.pushEvent("thr_qa_cp", {
+      scope: { kind: "thread" },
+      type: "client/turn/requested",
+      data: {
+        direction: "outbound",
+        requestId: "req_quote",
+        initiator: "user",
+        senderThreadId: null,
+        source: "tell",
+        target: { kind: "new-turn" },
+        execution: {
+          model: "gemini-4-carbon",
+          permissionMode: "accept-edits",
+          reasoningLevel: "high",
+          serviceTier: "default",
+          source: "client/turn/requested",
+        },
+        input: [
+          {
+            type: "text",
+            text: "> Column grammar parses prefix modifiers — wdym?",
+            mentions: [],
+          },
+        ],
+        request: { method: "turn/start", params: {} },
+      },
+    } as never);
+    env.pushEvent("thr_qa_cp", {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_qa_2" },
+    } as never);
+    env.pushEvent("thr_qa_cp", {
+      scope: { kind: "thread" },
+      type: "thread/contextWindowUsage/updated",
+      data: {
+        providerThreadId: "prov_qa_2",
+        contextWindowUsage: {
+          usedTokens: 45_000,
+          modelContextWindow: 1_048_576,
+          estimated: false,
+        },
+      },
+    } as never);
+
+    // Both freehand_recall tool and CLI rank archived assistant reply before current-session quote.
+    const recalled = String(
+      await harness.behavior.callAgentTool(
+        "freehand_recall",
+        { query: "Column grammar parses prefix modifiers" },
+        { threadId: "thr_qa_cp", projectId: "proj_1" },
+      ),
+    );
+    const archivedIdx = recalled.indexOf("[assistant] Assistant reply");
+    const currentIdx = recalled.indexOf("[user] User message (current session)");
+    expect(archivedIdx).toBeGreaterThan(-1);
+    expect(currentIdx).toBeGreaterThan(archivedIdx);
+
+    const cliRecalled = await harness.behavior.runCli([
+      "recall",
+      "Column grammar parses prefix modifiers",
+      "--thread",
+      "thr_qa_cp",
+    ]);
+    expect(cliRecalled.exitCode).toBe(0);
+    expect(cliRecalled.stdout.indexOf("[assistant] Assistant reply")).toBeGreaterThan(-1);
+    expect(cliRecalled.stdout.indexOf("[user] User message (current session)")).toBeGreaterThan(
+      cliRecalled.stdout.indexOf("[assistant] Assistant reply"),
+    );
+
+    // 3. Passing next_step returns the short-status-line auto-continue instruction.
+    const autoRes = await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Ready for implementation.", next_step: "Implement classifier prototype." },
+      { threadId: "thr_qa_cp", projectId: "proj_1" },
+    );
+    expect(String(autoRes)).toContain("Checkpoint #2 staged with auto-continue.");
+    expect(String(autoRes)).toContain("short status line");
+  });
 });

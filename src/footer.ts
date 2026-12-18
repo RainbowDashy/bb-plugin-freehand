@@ -37,7 +37,7 @@ export function buildStandingContract(
     "## FreeHand Context & Working Memory",
     "- `[meter]` lines report live context occupancy against this CLI's auto-compact ceiling, cache hit share, checkpoint count, and elapsed turn time.",
     policyLine,
-    "- `freehand_checkpoint` saves `brief` (current state, key decisions, exact paths/symbols, dead ends) and sticky `pinned` invariants (goal & hard user constraints; omit to keep prior). Pass `next_step` to auto-continue in the fresh session, or omit it to wait for the user, then end your turn with a short status line and no further tool calls.",
+    "- `freehand_checkpoint` saves `brief` (current state, key decisions, exact paths/symbols, dead ends) and sticky `pinned` invariants (goal & hard user constraints; omit to keep prior). Pass `next_step` to auto-continue in the fresh session (reply with a short status line), or omit it to wait for the user (reply normally with your full answer); either way, make no further tool calls after staging—BB clears the session once your turn ends.",
     "- Call `freehand_recall({ query, offset? })` after a reset to inspect pre-checkpoint history verbatim (`#seq`, `#A..B`, `checkpoint[:K]`, `mode:touched [path]`, `mode:diff <terms>`, `/regex/`, or FTS terms).",
   ].join("\n");
 }

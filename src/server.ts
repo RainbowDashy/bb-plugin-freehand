@@ -2033,7 +2033,11 @@ export default async function plugin(bb: BbPluginApi) {
           return `Checkpoint #${nextCpNum} staged (unattended hop limit ${currentSettings.maxAutoCheckpoints} reached; planned next_step saved to footer and paused for user confirmation). Summarize status for the user and finish this turn now with no further tool calls.`;
         }
 
-        return `Checkpoint #${nextCpNum} staged. Finish this turn now with a short status line and make no further tool calls.`;
+        if (stagedNextStep) {
+          return `Checkpoint #${nextCpNum} staged with auto-continue. Finish this turn now with a short status line and make no further tool calls; BB will clear the session and start your next_step automatically.`;
+        }
+
+        return `Checkpoint #${nextCpNum} staged. Finish your response to the user normally and make no further tool calls; BB will clear the session once this turn ends.`;
       });
     },
   });
@@ -2086,7 +2090,9 @@ export default async function plugin(bb: BbPluginApi) {
       }
 
       const bodyBudget = Math.max(500, RECALL_MAX_CHARS - meterSuffix.length);
-      const output = runRecallQuery(db, threadId, args.query, args.offset ?? 0, bodyBudget);
+      const output = runRecallQuery(db, threadId, args.query, args.offset ?? 0, bodyBudget, {
+        archiveCutoffSeq: state.applied_at_clear_seq,
+      });
       return `${output}${meterSuffix}`;
     },
   });
@@ -2884,13 +2890,14 @@ export default async function plugin(bb: BbPluginApi) {
                 hint: "Pass `--thread <thread-id>`.",
               });
             }
-            await withThreadLock(threadId, () => syncThreadEvents(threadId));
+            const { state } = await withThreadLock(threadId, () => syncThreadEvents(threadId));
             const out = runRecallQuery(
               db,
               threadId,
               input.positionals.query,
               input.options.offset,
               RECALL_MAX_CHARS,
+              { archiveCutoffSeq: state.applied_at_clear_seq },
             );
             return { exitCode: 0, stdout: out };
           },

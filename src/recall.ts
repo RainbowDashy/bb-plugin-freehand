@@ -842,12 +842,44 @@ function queryTouchedFiles(
   );
 }
 
+function currentSessionTag(seq: number, archiveCutoffSeq: number): string {
+  return archiveCutoffSeq > 0 && seq > archiveCutoffSeq ? " (current session)" : "";
+}
+
+function resolveArchiveCutoffSeq(
+  db: Database.Database,
+  threadId: string,
+  explicitCutoffSeq?: number,
+): number {
+  if (explicitCutoffSeq !== undefined) {
+    return Number.isFinite(explicitCutoffSeq) && explicitCutoffSeq > 0
+      ? Math.floor(explicitCutoffSeq)
+      : 0;
+  }
+  const row = db
+    .prepare(`SELECT applied_at_clear_seq FROM thread_state WHERE thread_id = ?`)
+    .get(threadId) as { applied_at_clear_seq?: number } | undefined;
+  return typeof row?.applied_at_clear_seq === "number" && row.applied_at_clear_seq > 0
+    ? Math.floor(row.applied_at_clear_seq)
+    : 0;
+}
+
+export interface RecallQueryOptions {
+  /**
+   * Event sequence of the latest context clear (`applied_at_clear_seq`).
+   * When > 0, ranked searches return archived pre-clear entries (`seq <= archiveCutoffSeq`)
+   * ahead of current-session entries (`seq > archiveCutoffSeq`), and label current-session hits.
+   */
+  archiveCutoffSeq?: number;
+}
+
 function queryDiffEntries(
   db: Database.Database,
   threadId: string,
   rawTerms: string | undefined,
   offset: number,
   maxChars: number,
+  archiveCutoffSeq: number,
 ): string {
   const terms = (rawTerms ?? "").trim();
   if (!terms) {
@@ -867,7 +899,8 @@ function queryDiffEntries(
       return "No diff entries found for this thread.";
     }
     const blocks = rows.map(
-      (r) => `#${r.seq} [diff] ${r.title}\n${formatSnippet(r.body, [], 500)}`,
+      (r) =>
+        `#${r.seq} [diff] ${r.title}${currentSessionTag(r.seq, archiveCutoffSeq)}\n${formatSnippet(r.body, [], 500)}`,
     );
     return packLines(
       `Diff entries (${countRow.cnt} total):`,
@@ -885,10 +918,10 @@ function queryDiffEntries(
        FROM recall_fts
        JOIN recall_entries e ON e.rowid = recall_fts.rowid
        WHERE recall_fts MATCH ? AND e.thread_id = ? AND e.kind = 'diff'
-       ORDER BY rank
+       ORDER BY (CASE WHEN ? > 0 AND e.seq <= ? THEN 0 ELSE 1 END) ASC, rank ASC, e.seq DESC
        LIMIT 25 OFFSET ?`,
     )
-    .all(sanitized, threadId, offset) as Array<{
+    .all(sanitized, threadId, archiveCutoffSeq, archiveCutoffSeq, offset) as Array<{
     seq: number;
     kind: string;
     tool_name: string | null;
@@ -901,7 +934,8 @@ function queryDiffEntries(
   }
   const needleTerms = terms.split(/\s+/).filter(Boolean);
   const blocks = rows.map(
-    (r) => `#${r.seq} [diff] ${r.title}\n${formatSnippet(r.body, needleTerms, 500)}`,
+    (r) =>
+      `#${r.seq} [diff] ${r.title}${currentSessionTag(r.seq, archiveCutoffSeq)}\n${formatSnippet(r.body, needleTerms, 500)}`,
   );
   return packLines(
     `Diff matches for "${terms}":`,
@@ -919,6 +953,7 @@ function queryRegexEntries(
   rawFlags: string,
   offset: number,
   maxChars: number,
+  archiveCutoffSeq: number,
 ): string {
   // Strip 'g' and 'y' so stateful .exec() does not skip alternating matches.
   const safeFlags = rawFlags.replace(/[gy]/g, "");
@@ -955,7 +990,7 @@ function queryRegexEntries(
   }
   const blocks = sliced.map(
     ({ row, matchText }) =>
-      `#${row.seq} [${row.kind}${row.tool_name ? `:${row.tool_name}` : ""}] ${row.title}\n${formatSnippet(row.body, matchText ? [matchText] : [], 450)}`,
+      `#${row.seq} [${row.kind}${row.tool_name ? `:${row.tool_name}` : ""}] ${row.title}${currentSessionTag(row.seq, archiveCutoffSeq)}\n${formatSnippet(row.body, matchText ? [matchText] : [], 450)}`,
   );
   return packLines(
     `Regex /${pattern}/${rawFlags} (${matched.length} matches):`,
@@ -972,6 +1007,7 @@ function queryBm25Entries(
   query: string,
   offset: number,
   maxChars: number,
+  archiveCutoffSeq: number,
 ): string {
   const sanitized = sanitizeFts5Query(query);
   if (!sanitized) {
@@ -984,10 +1020,10 @@ function queryBm25Entries(
        FROM recall_fts
        JOIN recall_entries e ON e.rowid = recall_fts.rowid
        WHERE recall_fts MATCH ? AND e.thread_id = ?
-       ORDER BY rank
+       ORDER BY (CASE WHEN ? > 0 AND e.seq <= ? THEN 0 ELSE 1 END) ASC, rank ASC, e.seq DESC
        LIMIT 25 OFFSET ?`,
     )
-    .all(sanitized, threadId, offset) as Array<{
+    .all(sanitized, threadId, archiveCutoffSeq, archiveCutoffSeq, offset) as Array<{
     seq: number;
     kind: string;
     tool_name: string | null;
@@ -1003,7 +1039,7 @@ function queryBm25Entries(
   const needleTerms = query.split(/\s+/).filter(Boolean);
   const blocks = rows.map(
     (r) =>
-      `#${r.seq} [${r.kind}${r.tool_name ? `:${r.tool_name}` : ""}] ${r.title}\n${formatSnippet(r.body, needleTerms, 420)}`,
+      `#${r.seq} [${r.kind}${r.tool_name ? `:${r.tool_name}` : ""}] ${r.title}${currentSessionTag(r.seq, archiveCutoffSeq)}\n${formatSnippet(r.body, needleTerms, 420)}`,
   );
   return packLines(
     `Recall results for "${query}" (use "#<seq>" to inspect any entry in full):`,
@@ -1020,6 +1056,7 @@ export function runRecallQuery(
   rawQuery: string,
   offset = 0,
   maxChars = RECALL_MAX_CHARS,
+  options?: RecallQueryOptions,
 ): string {
   const query = rawQuery.trim();
   const safeOffset = Math.max(0, Math.floor(offset));
@@ -1051,9 +1088,18 @@ export function runRecallQuery(
     return queryTouchedFiles(db, threadId, touchedMatch[1], safeOffset, maxChars);
   }
 
+  const archiveCutoffSeq = resolveArchiveCutoffSeq(db, threadId, options?.archiveCutoffSeq);
+
   const diffMatch = /^mode:diff(?:\s+(.*))?$/i.exec(query);
   if (diffMatch) {
-    return queryDiffEntries(db, threadId, diffMatch[1], safeOffset, maxChars);
+    return queryDiffEntries(
+      db,
+      threadId,
+      diffMatch[1],
+      safeOffset,
+      maxChars,
+      archiveCutoffSeq,
+    );
   }
 
   const regexMatch = /^\/(.+)\/([gimsuy]*)$/.exec(query);
@@ -1065,8 +1111,9 @@ export function runRecallQuery(
       regexMatch[2] || "i",
       safeOffset,
       maxChars,
+      archiveCutoffSeq,
     );
   }
 
-  return queryBm25Entries(db, threadId, query, safeOffset, maxChars);
+  return queryBm25Entries(db, threadId, query, safeOffset, maxChars, archiveCutoffSeq);
 }
