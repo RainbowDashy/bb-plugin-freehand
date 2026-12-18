@@ -1,4 +1,11 @@
-import { useEffect, useId, useRef, useState } from "react";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from "react";
 import {
   Markdown,
   definePluginApp,
@@ -21,7 +28,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Icon } from "@/components/ui/icon";
 import {
   appRpcContract,
   computeCachePercent,
@@ -29,6 +35,8 @@ import {
   type CheckpointSummary,
   type ThreadInspectorState,
 } from "./contract.js";
+
+type InspectorTab = "active" | "history";
 
 function formatStatusDetails(state: ThreadInspectorState): string {
   if (state.isBlackholeRunning) {
@@ -82,6 +90,19 @@ function formatTriggerLabel(kind: CheckpointSummary["triggerKind"]): string {
   }
 }
 
+function formatShortTriggerLabel(
+  kind: CheckpointSummary["triggerKind"],
+): string {
+  switch (kind) {
+    case "agent":
+      return "Agent";
+    case "user_warm":
+      return "Manual";
+    case "overflow_recovery":
+      return "Overflow";
+  }
+}
+
 function formatTokenDelta(
   cp: CheckpointSummary,
   prev: CheckpointSummary | undefined,
@@ -91,8 +112,35 @@ function formatTokenDelta(
   if (!prev || prev.tokensBefore === null) return base;
   const delta = cp.tokensBefore - prev.tokensBefore;
   if (delta === 0) return base;
-  const sign = delta > 0 ? "+" : "-";
+  const sign = delta > 0 ? "+" : "−";
   return `${base} (${sign}${formatCompactTokens(Math.abs(delta))} vs CP #${prev.cpNumber})`;
+}
+
+function formatCompactTokenDelta(
+  cp: CheckpointSummary,
+  prev: CheckpointSummary | undefined,
+): string {
+  if (cp.tokensBefore === null) return "n/a";
+  const base = formatCompactTokens(cp.tokensBefore);
+  if (!prev || prev.tokensBefore === null) return base;
+  const delta = cp.tokensBefore - prev.tokensBefore;
+  if (delta === 0) return base;
+  const sign = delta > 0 ? "+" : "−";
+  return `${base} (${sign}${formatCompactTokens(Math.abs(delta))})`;
+}
+
+function formatCheckpointTime(createdAtMs: number): string | null {
+  if (!Number.isFinite(createdAtMs) || createdAtMs <= 0) return null;
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(new Date(createdAtMs));
+  } catch {
+    return null;
+  }
 }
 
 function useTriggerCheckpoint(threadId: string) {
@@ -121,16 +169,26 @@ function useTriggerCheckpoint(threadId: string) {
   };
 }
 
-function WorkingMemoryInspectorBody({
+function FreehandInspectorDialog({
+  open,
+  onOpenChange,
   state,
   threadStatus,
+  lastTriggerRef,
 }: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   state: ThreadInspectorState;
   threadStatus: string | null;
+  lastTriggerRef: React.RefObject<HTMLElement | null>;
 }) {
   const enabledId = useId();
-  const historyId = useId();
-  const [expandedCps, setExpandedCps] = useState<Record<number, boolean>>({});
+  const tabBaseId = useId();
+  const detailScrollRef = useRef<HTMLDivElement | null>(null);
+  const cpButtonRefs = useRef<Record<number, HTMLButtonElement | null>>({});
+
+  const [activeTab, setActiveTab] = useState<InspectorTab>("active");
+  const [selectedCpNumber, setSelectedCpNumber] = useState<number | null>(null);
   const [confirmingForget, setConfirmingForget] = useState(false);
 
   const triggerCheckpoint = useTriggerCheckpoint(state.threadId);
@@ -143,7 +201,35 @@ function WorkingMemoryInspectorBody({
     method: "setThreadEnabled",
   });
 
+  const hasHistory = state.checkpoints.length > 0;
+  const orderedCheckpoints = useMemo(
+    () =>
+      [...state.checkpoints].reverse().map((cp, reversedIdx, arr) => {
+        const chronologicalPrev = arr[reversedIdx + 1];
+        return { cp, prev: chronologicalPrev };
+      }),
+    [state.checkpoints],
+  );
+
+  const newestCpNumber = orderedCheckpoints[0]?.cp.cpNumber ?? null;
+  const resolvedTab: InspectorTab =
+    activeTab === "history" && hasHistory ? "history" : "active";
+  const resolvedSelected =
+    orderedCheckpoints.find((item) => item.cp.cpNumber === selectedCpNumber) ??
+    orderedCheckpoints[0] ??
+    null;
+
   const isConfirmingForget = confirmingForget && state.activeMemory;
+  const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      setConfirmingForget(false);
+      setActiveTab(!state.activeMemory && hasHistory ? "history" : "active");
+      setSelectedCpNumber(newestCpNumber);
+    }
+    wasOpenRef.current = open;
+  }, [open, state.activeMemory, hasHistory, newestCpNumber]);
 
   useEffect(() => {
     if (!state.activeMemory) {
@@ -152,17 +238,12 @@ function WorkingMemoryInspectorBody({
   }, [state.activeMemory]);
 
   useEffect(() => {
-    if (!isConfirmingForget) return;
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        setConfirmingForget(false);
-      }
+    if (resolvedTab !== "history") return;
+    const scroller = detailScrollRef.current;
+    if (scroller) {
+      scroller.scrollTop = 0;
     }
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [isConfirmingForget]);
+  }, [resolvedSelected?.cp.cpNumber, resolvedTab]);
 
   const isBusyTurn = threadStatus === "active" || threadStatus === "starting";
   const canWarmCheckpoint =
@@ -229,270 +310,496 @@ function WorkingMemoryInspectorBody({
     }
   }
 
-  function toggleCp(cpNumber: number) {
-    setExpandedCps((prev) => ({ ...prev, [cpNumber]: !prev[cpNumber] }));
+  function handleTabKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>) {
+    if (!hasHistory) return;
+    if (
+      event.key === "ArrowLeft" ||
+      event.key === "ArrowRight" ||
+      event.key === "Home" ||
+      event.key === "End"
+    ) {
+      event.preventDefault();
+      const nextTab: InspectorTab =
+        event.key === "Home"
+          ? "active"
+          : event.key === "End"
+            ? "history"
+            : resolvedTab === "active"
+              ? "history"
+              : "active";
+      setActiveTab(nextTab);
+      const nextEl = document.getElementById(`${tabBaseId}-tab-${nextTab}`);
+      nextEl?.focus();
+    }
   }
 
-  return (
-    <div className="flex flex-col text-sm text-foreground">
-      {state.isBlackholeRunning ? (
-        <div className="mb-3 rounded-sm border border-border bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
-          FreeHand is paused because{" "}
-          <strong className="font-medium text-foreground">Blackhole</strong> is
-          enabled. Disable Blackhole in Installed Plugins to activate FreeHand.
-        </div>
-      ) : null}
+  function handleCheckpointKeyDown(
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowDown" || event.key === "ArrowRight") {
+      nextIndex = Math.min(orderedCheckpoints.length - 1, index + 1);
+    } else if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
+      nextIndex = Math.max(0, index - 1);
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = orderedCheckpoints.length - 1;
+    }
+    if (nextIndex === null || nextIndex === index) return;
+    event.preventDefault();
+    const target = orderedCheckpoints[nextIndex];
+    if (!target) return;
+    setSelectedCpNumber(target.cp.cpNumber);
+    const btn = cpButtonRefs.current[target.cp.cpNumber];
+    btn?.focus();
+    btn?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
 
-      {!state.isBlackholeRunning &&
+  const hasNotices =
+    state.isBlackholeRunning ||
+    (!state.isBlackholeRunning &&
       state.enabled &&
-      state.sessionToolsState === "unattached" ? (
-        <div
-          role="status"
-          className="mb-3 rounded-sm border border-border bg-muted/50 px-3 py-2 text-xs leading-relaxed text-muted-foreground"
-        >
-          <strong className="font-medium text-foreground">
-            Tools not attached to this live session.
-          </strong>{" "}
-          This thread started while FreeHand was off or reloading. Stop and
-          resume the thread (or clear context) so the agent receives{" "}
-          <code className="font-mono text-foreground">freehand_checkpoint</code>{" "}
-          and{" "}
-          <code className="font-mono text-foreground">freehand_recall</code>.
-        </div>
-      ) : null}
-
-      {!state.isBlackholeRunning &&
+      state.sessionToolsState === "unattached") ||
+    (!state.isBlackholeRunning &&
       !state.pendingCheckpoint &&
       !state.queuedWarmCheckpoint &&
-      state.lastCheckpointError ? (
-        <div
-          role="status"
-          className="mb-3 rounded-sm border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs leading-relaxed text-muted-foreground"
-        >
-          <strong className="font-medium text-foreground">
-            Last checkpoint skipped:
-          </strong>{" "}
-          {state.lastCheckpointError}
-        </div>
-      ) : null}
+      Boolean(state.lastCheckpointError));
 
-      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 pb-3">
-        <div className="flex flex-wrap items-center gap-2.5">
-          {canRecover ? (
-            <Button
-              size="sm"
-              variant="default"
-              className="relative before:absolute before:-inset-y-1.5 before:inset-x-0"
-              disabled={triggerCheckpoint.isPending}
-              onClick={() => void triggerCheckpoint.trigger(true)}
+  const selectedTime = resolvedSelected
+    ? formatCheckpointTime(resolvedSelected.cp.createdAtMs)
+    : null;
+
+  const hasContent = hasHistory || state.activeMemory;
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        className={`flex max-w-3xl flex-col gap-0 overflow-hidden p-0 ${
+          hasContent
+            ? "h-[min(82dvh,680px)] max-md:h-[78dvh]"
+            : "max-h-[82dvh]"
+        }`}
+        onEscapeKeyDown={(event) => {
+          if (isConfirmingForget) {
+            event.preventDefault();
+            setConfirmingForget(false);
+          }
+        }}
+        onCloseAutoFocus={(event) => {
+          const el = lastTriggerRef.current;
+          if (el && el.isConnected) {
+            event.preventDefault();
+            el.focus();
+          }
+        }}
+      >
+        <div className="shrink-0 border-b border-border px-5 pt-5 max-md:px-4 max-md:pt-2">
+          <DialogHeader className="pr-10">
+            <DialogTitle>FreeHand working memory</DialogTitle>
+            <DialogDescription className="text-xs tabular-nums">
+              {formatStatusDetails(state)}
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="mt-3.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 pb-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              {canRecover ? (
+                <Button
+                  size="sm"
+                  variant="default"
+                  className="relative before:absolute before:-inset-y-1.5 before:inset-x-0"
+                  disabled={triggerCheckpoint.isPending}
+                  onClick={() => void triggerCheckpoint.trigger(true)}
+                >
+                  {triggerCheckpoint.isPending
+                    ? "Recovering…"
+                    : "Recover context"}
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="default"
+                  className="relative before:absolute before:-inset-y-1.5 before:inset-x-0"
+                  disabled={!canWarmCheckpoint || triggerCheckpoint.isPending}
+                  onClick={() => void triggerCheckpoint.trigger(false)}
+                >
+                  {warmCheckpointLabel}
+                </Button>
+              )}
+              {checkpointDisabledHint ? (
+                <span className="text-xs text-muted-foreground">
+                  {checkpointDisabledHint}
+                </span>
+              ) : null}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {state.activeMemory ? (
+                isConfirmingForget ? (
+                  <div
+                    role="group"
+                    aria-label="Confirm forgetting working memory"
+                    className="flex flex-wrap items-center gap-1.5"
+                  >
+                    <span className="text-xs text-muted-foreground">
+                      Forget active memory?
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      className="relative before:absolute before:-inset-y-1.5 before:inset-x-0"
+                      disabled={forgetMemory.isPending}
+                      onClick={() => void handleForget()}
+                    >
+                      {forgetMemory.isPending ? "Clearing…" : "Confirm"}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="relative before:absolute before:-inset-y-1.5 before:inset-x-0"
+                      disabled={forgetMemory.isPending}
+                      onClick={() => setConfirmingForget(false)}
+                    >
+                      Cancel
+                    </Button>
+                  </div>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="relative text-muted-foreground hover:text-destructive before:absolute before:-inset-y-1.5 before:inset-x-0"
+                    disabled={forgetMemory.isPending}
+                    onClick={() => setConfirmingForget(true)}
+                  >
+                    Forget memory
+                  </Button>
+                )
+              ) : null}
+
+              {state.activeMemory ? (
+                <span aria-hidden="true" className="h-4 w-px bg-border" />
+              ) : null}
+
+              <label
+                htmlFor={enabledId}
+                className="inline-flex min-h-9 max-md:pointer-coarse:min-h-11 cursor-pointer select-none touch-manipulation items-center gap-2 px-1.5 py-1.5 text-xs text-muted-foreground transition-colors duration-150 hover:duration-0 hover:text-foreground motion-reduce:transition-none"
+              >
+                <Checkbox
+                  id={enabledId}
+                  checked={state.enabled}
+                  disabled={setEnabled.isPending}
+                  onCheckedChange={(checked) =>
+                    void handleEnabledChange(checked)
+                  }
+                />
+                <span>Enabled</span>
+              </label>
+            </div>
+          </div>
+
+          {hasNotices ? (
+            <div className="flex flex-col gap-2 pb-3">
+              {state.isBlackholeRunning ? (
+                <div className="rounded-md border border-border bg-muted/50 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+                  FreeHand is paused because{" "}
+                  <strong className="font-medium text-foreground">
+                    Blackhole
+                  </strong>{" "}
+                  is enabled. Disable Blackhole in Installed Plugins to activate
+                  FreeHand.
+                </div>
+              ) : null}
+
+              {!state.isBlackholeRunning &&
+              state.enabled &&
+              state.sessionToolsState === "unattached" ? (
+                <div
+                  role="status"
+                  className="rounded-md border border-border bg-muted/50 px-3 py-2 text-xs leading-relaxed text-muted-foreground"
+                >
+                  <strong className="font-medium text-foreground">
+                    Tools not attached to this live session.
+                  </strong>{" "}
+                  This thread started while FreeHand was off or reloading. Stop
+                  and resume the thread (or clear context) so the agent receives{" "}
+                  <code className="font-mono text-foreground">
+                    freehand_checkpoint
+                  </code>{" "}
+                  and{" "}
+                  <code className="font-mono text-foreground">
+                    freehand_recall
+                  </code>
+                  .
+                </div>
+              ) : null}
+
+              {!state.isBlackholeRunning &&
+              !state.pendingCheckpoint &&
+              !state.queuedWarmCheckpoint &&
+              state.lastCheckpointError ? (
+                <div
+                  role="status"
+                  className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs leading-relaxed text-muted-foreground"
+                >
+                  <strong className="font-medium text-foreground">
+                    Last checkpoint skipped:
+                  </strong>{" "}
+                  {state.lastCheckpointError}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {hasHistory ? (
+            <div
+              role="tablist"
+              aria-label="Working memory views"
+              className="-mb-px flex items-center gap-5"
             >
-              {triggerCheckpoint.isPending ? "Recovering…" : "Recover context"}
-            </Button>
-          ) : (
-            <Button
-              size="sm"
-              variant="default"
-              className="relative before:absolute before:-inset-y-1.5 before:inset-x-0"
-              disabled={!canWarmCheckpoint || triggerCheckpoint.isPending}
-              onClick={() => void triggerCheckpoint.trigger(false)}
-            >
-              {warmCheckpointLabel}
-            </Button>
-          )}
-          {checkpointDisabledHint ? (
-            <span className="text-xs text-muted-foreground">
-              {checkpointDisabledHint}
-            </span>
+              <button
+                id={`${tabBaseId}-tab-active`}
+                type="button"
+                role="tab"
+                aria-selected={resolvedTab === "active"}
+                aria-controls={`${tabBaseId}-panel-active`}
+                tabIndex={resolvedTab === "active" ? 0 : -1}
+                onClick={() => setActiveTab("active")}
+                onKeyDown={handleTabKeyDown}
+                className={`relative inline-flex min-h-9 max-md:pointer-coarse:min-h-11 cursor-pointer touch-manipulation items-center gap-1.5 pb-2.5 pt-1 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring motion-reduce:transition-none ${
+                  resolvedTab === "active"
+                    ? "text-foreground after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:bg-foreground"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <span>Active memory</span>
+              </button>
+
+              <button
+                id={`${tabBaseId}-tab-history`}
+                type="button"
+                role="tab"
+                aria-selected={resolvedTab === "history"}
+                aria-controls={`${tabBaseId}-panel-history`}
+                tabIndex={resolvedTab === "history" ? 0 : -1}
+                onClick={() => setActiveTab("history")}
+                onKeyDown={handleTabKeyDown}
+                className={`relative inline-flex min-h-9 max-md:pointer-coarse:min-h-11 cursor-pointer touch-manipulation items-center gap-1.5 pb-2.5 pt-1 text-xs font-medium transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring motion-reduce:transition-none ${
+                  resolvedTab === "history"
+                    ? "text-foreground after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:bg-foreground"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <span>History</span>
+                <span className="rounded-full bg-muted px-1.5 py-0.5 text-[11px] leading-none tabular-nums text-muted-foreground">
+                  {state.checkpoints.length}
+                </span>
+              </button>
+            </div>
           ) : null}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {state.activeMemory ? (
-            isConfirmingForget ? (
-              <div
-                role="group"
-                aria-label="Confirm forgetting working memory"
-                className="flex flex-wrap items-center gap-1.5"
-              >
-                <span className="text-xs text-muted-foreground">
-                  Forget active memory?
-                </span>
-                <Button
-                  size="sm"
-                  variant="destructive"
-                  className="relative before:absolute before:-inset-y-1.5 before:inset-x-0"
-                  disabled={forgetMemory.isPending}
-                  onClick={() => void handleForget()}
-                >
-                  {forgetMemory.isPending ? "Clearing…" : "Confirm"}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="relative before:absolute before:-inset-y-1.5 before:inset-x-0"
-                  disabled={forgetMemory.isPending}
-                  onClick={() => setConfirmingForget(false)}
-                >
-                  Cancel
-                </Button>
+        {resolvedTab === "active" ? (
+          <div
+            id={`${tabBaseId}-panel-active`}
+            role={hasHistory ? "tabpanel" : undefined}
+            aria-labelledby={hasHistory ? `${tabBaseId}-tab-active` : undefined}
+            className="min-h-0 flex-1 overflow-y-auto px-5 py-4 max-md:px-4"
+          >
+            {state.activeMemory ? (
+              <div className="divide-y divide-border">
+                {state.pinned ? (
+                  <section className="pb-4 first:pt-0">
+                    <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">
+                      Pinned goal &amp; constraints
+                    </h4>
+                    <div className="max-w-[65ch] text-xs leading-relaxed">
+                      <Markdown content={state.pinned} />
+                    </div>
+                  </section>
+                ) : null}
+
+                {state.brief ? (
+                  <section className="py-4 first:pt-0 last:pb-0">
+                    <h4 className="mb-1.5 text-xs font-medium tabular-nums text-muted-foreground">
+                      Active working brief (CP #{state.checkpointCount})
+                    </h4>
+                    <div className="max-w-[65ch] text-xs leading-relaxed">
+                      <Markdown content={state.brief} />
+                    </div>
+                  </section>
+                ) : null}
+
+                {state.mechanicalFooter ? (
+                  <section className="pt-4 first:pt-0">
+                    <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">
+                      Mechanical ground truth
+                    </h4>
+                    <div className="max-w-[65ch] text-xs leading-relaxed text-muted-foreground">
+                      <Markdown content={state.mechanicalFooter} />
+                    </div>
+                  </section>
+                ) : null}
               </div>
             ) : (
-              <Button
-                size="sm"
-                variant="ghost"
-                className="relative text-muted-foreground hover:text-destructive before:absolute before:-inset-y-1.5 before:inset-x-0"
-                disabled={forgetMemory.isPending}
-                onClick={() => setConfirmingForget(true)}
-              >
-                Forget memory
-              </Button>
-            )
-          ) : null}
-
-          {state.activeMemory ? (
-            <span aria-hidden="true" className="h-4 w-px bg-border" />
-          ) : null}
-
-          <label
-            htmlFor={enabledId}
-            className="inline-flex min-h-9 max-md:pointer-coarse:min-h-11 cursor-pointer select-none touch-manipulation items-center gap-2 px-1.5 py-1.5 text-xs text-muted-foreground transition-colors duration-150 hover:duration-0 hover:text-foreground motion-reduce:transition-none"
+              <div className="py-6">
+                <p className="text-xs font-medium text-foreground">
+                  No active working memory
+                </p>
+                <p className="mt-1.5 max-w-[65ch] text-xs leading-relaxed text-muted-foreground">
+                  The agent can call{" "}
+                  <code className="font-mono text-foreground">
+                    freehand_checkpoint
+                  </code>{" "}
+                  at a phase boundary, or use{" "}
+                  <strong className="font-medium text-foreground">
+                    Checkpoint now
+                  </strong>{" "}
+                  (or{" "}
+                  <strong className="font-medium text-foreground">
+                    Queue checkpoint
+                  </strong>{" "}
+                  during a turn) whenever you want a clean slate.
+                </p>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div
+            id={`${tabBaseId}-panel-history`}
+            role="tabpanel"
+            aria-labelledby={`${tabBaseId}-tab-history`}
+            className="flex min-h-0 flex-1 flex-col overflow-hidden sm:flex-row"
           >
-            <Checkbox
-              id={enabledId}
-              checked={state.enabled}
-              disabled={setEnabled.isPending}
-              onCheckedChange={(checked) => void handleEnabledChange(checked)}
-            />
-            <span>Enabled</span>
-          </label>
-        </div>
-      </div>
-
-      {state.activeMemory ? (
-        <div className="divide-y divide-border border-t border-border">
-          {state.pinned ? (
-            <section className="py-3">
-              <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">
-                Pinned goal &amp; constraints
-              </h4>
-              <div className="max-w-[65ch] text-xs leading-relaxed">
-                <Markdown content={state.pinned} />
-              </div>
-            </section>
-          ) : null}
-
-          {state.brief ? (
-            <section className="py-3">
-              <h4 className="mb-1.5 text-xs font-medium tabular-nums text-muted-foreground">
-                Active working brief (CP #{state.checkpointCount})
-              </h4>
-              <div className="max-w-[65ch] text-xs leading-relaxed">
-                <Markdown content={state.brief} />
-              </div>
-            </section>
-          ) : null}
-
-          {state.mechanicalFooter ? (
-            <section className="py-3">
-              <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">
-                Mechanical ground truth
-              </h4>
-              <div className="max-w-[65ch] text-xs leading-relaxed text-muted-foreground">
-                <Markdown content={state.mechanicalFooter} />
-              </div>
-            </section>
-          ) : null}
-        </div>
-      ) : (
-        <div className="border-t border-border py-4">
-          <p className="text-xs font-medium text-foreground">
-            No active working memory
-          </p>
-          <p className="mt-1 max-w-[65ch] text-xs leading-relaxed text-muted-foreground">
-            The agent can call{" "}
-            <code className="font-mono text-foreground">
-              freehand_checkpoint
-            </code>{" "}
-            at a phase boundary, or use{" "}
-            <strong className="font-medium text-foreground">
-              Checkpoint now
-            </strong>{" "}
-            (or{" "}
-            <strong className="font-medium text-foreground">
-              Queue checkpoint
-            </strong>{" "}
-            during a turn) whenever you want a clean slate.
-          </p>
-        </div>
-      )}
-
-      {state.checkpoints.length > 0 ? (
-        <section className="border-t border-border pt-3">
-          <h4 className="mb-2 text-xs font-medium tabular-nums text-muted-foreground">
-            Checkpoint history ({state.checkpoints.length})
-          </h4>
-          <div className="divide-y divide-border overflow-hidden rounded-sm border border-border">
-            {state.checkpoints.map((cp, index) => {
-              const isOpen = Boolean(expandedCps[cp.cpNumber]);
-              const prev = index > 0 ? state.checkpoints[index - 1] : undefined;
-              const panelId = `${historyId}-cp-${cp.cpNumber}`;
-              return (
-                <div key={cp.cpNumber}>
+            <nav
+              aria-label="Checkpoints"
+              className="flex shrink-0 flex-row gap-1 overflow-x-auto border-b border-border bg-muted/20 p-2 max-md:px-4 sm:w-56 sm:flex-col sm:overflow-x-hidden sm:overflow-y-auto sm:border-r sm:border-b-0"
+            >
+              {orderedCheckpoints.map(({ cp, prev }, index) => {
+                const isSelected =
+                  resolvedSelected?.cp.cpNumber === cp.cpNumber;
+                return (
                   <button
+                    key={cp.cpNumber}
+                    ref={(node) => {
+                      cpButtonRefs.current[cp.cpNumber] = node;
+                    }}
                     type="button"
-                    aria-expanded={isOpen}
-                    aria-controls={panelId}
-                    onClick={() => toggleCp(cp.cpNumber)}
-                    className="flex min-h-10 max-md:pointer-coarse:min-h-11 w-full cursor-pointer touch-manipulation items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors duration-150 hover:duration-0 hover:bg-muted/40 active:bg-muted/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring focus-visible:ring-inset motion-reduce:transition-none"
+                    aria-current={isSelected ? "true" : undefined}
+                    onClick={() => setSelectedCpNumber(cp.cpNumber)}
+                    onKeyDown={(event) => handleCheckpointKeyDown(event, index)}
+                    className={`group flex shrink-0 cursor-pointer touch-manipulation flex-col gap-0.5 rounded-md px-2.5 py-2 text-left transition-colors duration-150 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring motion-reduce:transition-none max-sm:min-h-11 max-sm:justify-center sm:w-full ${
+                      isSelected
+                        ? "bg-muted text-foreground"
+                        : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+                    }`}
                   >
-                    <span className="flex min-w-0 items-center gap-1.5 font-medium tabular-nums text-foreground">
-                      <Icon
-                        name="ChevronRight"
-                        aria-hidden="true"
-                        className={`size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 ease-out motion-reduce:transition-none ${isOpen ? "rotate-90" : ""}`}
-                      />
-                      <span className="truncate">
-                        CP #{cp.cpNumber} · {formatTriggerLabel(cp.triggerKind)}
+                    <span className="flex items-center justify-between gap-2 text-xs font-medium tabular-nums">
+                      <span
+                        className={
+                          isSelected ? "text-foreground" : "text-foreground/85"
+                        }
+                      >
+                        CP #{cp.cpNumber}
+                      </span>
+                      <span className="text-[11px] font-normal text-muted-foreground">
+                        {formatShortTriggerLabel(cp.triggerKind)}
                       </span>
                     </span>
-                    <span className="shrink-0 tabular-nums text-muted-foreground">
-                      {formatTokenDelta(cp, prev)} · clear #{cp.clearSeq}
+                    <span className="truncate text-[11px] tabular-nums text-muted-foreground">
+                      {formatCompactTokenDelta(cp, prev)}
+                      <span className="hidden sm:inline">
+                        {" "}
+                        · #{cp.clearSeq}
+                      </span>
                     </span>
                   </button>
-                  {isOpen ? (
-                    <div
-                      id={panelId}
-                      className="flex flex-col gap-2.5 border-t border-border bg-muted/20 px-3 py-2.5 text-xs"
-                    >
-                      {cp.pinned ? (
-                        <div className="max-w-[65ch] leading-relaxed">
-                          <div className="mb-1 font-medium text-muted-foreground">
-                            Pinned
-                          </div>
-                          <Markdown content={cp.pinned} />
-                        </div>
-                      ) : null}
-                      <div className="max-w-[65ch] leading-relaxed">
-                        <div className="mb-1 font-medium text-muted-foreground">
-                          Brief
-                        </div>
-                        <Markdown content={cp.brief} />
-                      </div>
-                      <div className="max-w-[65ch] leading-relaxed">
-                        <div className="mb-1 font-medium text-muted-foreground">
-                          Mechanical footer
-                        </div>
-                        <Markdown content={cp.mechanicalFooter} />
-                      </div>
+                );
+              })}
+            </nav>
+
+            <div
+              ref={detailScrollRef}
+              className="min-w-0 flex-1 overflow-y-auto px-5 py-4 max-md:px-4"
+            >
+              {resolvedSelected ? (
+                <div className="flex flex-col">
+                  <div className="border-b border-border pb-3">
+                    <div className="text-xs font-medium tabular-nums text-foreground">
+                      CP #{resolvedSelected.cp.cpNumber} ·{" "}
+                      {formatTriggerLabel(resolvedSelected.cp.triggerKind)}
                     </div>
-                  ) : null}
+                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs tabular-nums text-muted-foreground">
+                      <span>
+                        {formatTokenDelta(
+                          resolvedSelected.cp,
+                          resolvedSelected.prev,
+                        )}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span>clear #{resolvedSelected.cp.clearSeq}</span>
+                      {selectedTime ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>{selectedTime}</span>
+                        </>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div className="divide-y divide-border">
+                    {resolvedSelected.cp.pinned ? (
+                      <section className="py-4">
+                        <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">
+                          Pinned goal &amp; constraints
+                        </h4>
+                        <div className="max-w-[65ch] text-xs leading-relaxed">
+                          <Markdown content={resolvedSelected.cp.pinned} />
+                        </div>
+                      </section>
+                    ) : null}
+
+                    <section className="py-4">
+                      <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">
+                        Working brief
+                      </h4>
+                      <div className="max-w-[65ch] text-xs leading-relaxed">
+                        <Markdown content={resolvedSelected.cp.brief} />
+                      </div>
+                    </section>
+
+                    {resolvedSelected.cp.nextStep ? (
+                      <section className="py-4">
+                        <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">
+                          Next step
+                        </h4>
+                        <div className="max-w-[65ch] text-xs leading-relaxed">
+                          <Markdown content={resolvedSelected.cp.nextStep} />
+                        </div>
+                      </section>
+                    ) : null}
+
+                    {resolvedSelected.cp.mechanicalFooter ? (
+                      <section className="pt-4">
+                        <h4 className="mb-1.5 text-xs font-medium text-muted-foreground">
+                          Mechanical ground truth
+                        </h4>
+                        <div className="max-w-[65ch] text-xs leading-relaxed text-muted-foreground">
+                          <Markdown
+                            content={resolvedSelected.cp.mechanicalFooter}
+                          />
+                        </div>
+                      </section>
+                    ) : null}
+                  </div>
                 </div>
-              );
-            })}
+              ) : null}
+            </div>
           </div>
-        </section>
-      ) : null}
-    </div>
+        )}
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -537,9 +844,7 @@ function FreehandCardRow({ threadId }: ExperimentalThreadContextCardProps) {
       size="sm"
       variant="outline"
       aria-label={
-        isBusyTurn
-          ? "Checkpoint after current turn"
-          : "Checkpoint now"
+        isBusyTurn ? "Checkpoint after current turn" : "Checkpoint now"
       }
       className="relative h-6 px-2 text-xs before:absolute before:-inset-y-2.5 before:-inset-x-1"
       disabled={triggerCheckpoint.isPending}
@@ -601,39 +906,23 @@ function FreehandCardRow({ threadId }: ExperimentalThreadContextCardProps) {
         }}
       />
 
-      <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent
-          className="max-h-[80dvh] max-w-2xl overflow-y-auto"
-          onCloseAutoFocus={(event) => {
-            const el = lastTriggerRef.current;
-            if (el && el.isConnected) {
-              event.preventDefault();
-              el.focus();
-            }
-          }}
-        >
-          <DialogHeader>
-            <DialogTitle>FreeHand working memory</DialogTitle>
-            <DialogDescription className="tabular-nums">
-              {formatStatusDetails(state)}
-            </DialogDescription>
-          </DialogHeader>
-          <WorkingMemoryInspectorBody
-            state={state}
-            threadStatus={threadStatus}
-          />
-        </DialogContent>
-      </Dialog>
+      <FreehandInspectorDialog
+        open={open}
+        onOpenChange={setOpen}
+        state={state}
+        threadStatus={threadStatus}
+        lastTriggerRef={lastTriggerRef}
+      />
     </>
   );
 }
 
 function FreehandBannerSummary({
   threadId,
-  isExpanded,
-  onToggle,
-  toggleRef,
 }: ExperimentalThreadContextSegmentProps) {
+  const [open, setOpen] = useState(false);
+  const lastTriggerRef = useRef<HTMLElement | null>(null);
+  const { thread } = experimental_useThread(threadId);
   const query = experimental_useRpcQuery({
     contract: appRpcContract,
     method: "getThreadState",
@@ -643,15 +932,33 @@ function FreehandBannerSummary({
   if (!state) return null;
 
   return (
-    <button
-      ref={toggleRef}
-      type="button"
-      aria-expanded={isExpanded}
-      onClick={onToggle}
-      className="relative inline-flex min-w-0 max-w-full cursor-pointer touch-manipulation items-center gap-1.5 rounded-sm text-xs text-muted-foreground transition-[color,transform] duration-150 ease-out hover:text-foreground active:scale-[0.98] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring motion-reduce:transition-none motion-reduce:active:scale-100 before:absolute before:-inset-y-3.5 before:-inset-x-1.5"
-    >
-      <span className="truncate tabular-nums">{formatStatusLabel(state)}</span>
-    </button>
+    <>
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onClick={() => {
+          lastTriggerRef.current =
+            document.activeElement instanceof HTMLElement
+              ? document.activeElement
+              : null;
+          setOpen(true);
+        }}
+        className="relative inline-flex min-w-0 max-w-full cursor-pointer touch-manipulation items-center gap-1.5 rounded-sm text-xs text-muted-foreground transition-[color,transform] duration-150 ease-out hover:text-foreground active:scale-[0.96] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring motion-reduce:transition-none motion-reduce:active:scale-100 before:absolute before:-inset-y-3.5 before:-inset-x-1.5"
+      >
+        <span className="truncate tabular-nums">
+          {formatStatusLabel(state)}
+        </span>
+      </button>
+
+      <FreehandInspectorDialog
+        open={open}
+        onOpenChange={setOpen}
+        state={state}
+        threadStatus={thread?.status ?? null}
+        lastTriggerRef={lastTriggerRef}
+      />
+    </>
   );
 }
 
@@ -708,44 +1015,6 @@ function FreehandBannerAction({
   );
 }
 
-function FreehandBannerDetails({
-  threadId,
-  isExpanded,
-  onToggle,
-  collapseRef,
-}: ExperimentalThreadContextSegmentProps) {
-  const { thread } = experimental_useThread(threadId);
-  const query = experimental_useRpcQuery({
-    contract: appRpcContract,
-    method: "getThreadState",
-    input: { threadId },
-  });
-
-  if (!isExpanded || !query.data) return null;
-
-  return (
-    <div className="flex flex-col gap-3 rounded-lg border border-border bg-card p-3">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-medium text-foreground">
-          FreeHand working memory
-        </span>
-        <button
-          ref={collapseRef}
-          type="button"
-          onClick={onToggle}
-          className="relative cursor-pointer touch-manipulation rounded-sm px-1.5 py-0.5 text-xs text-muted-foreground transition-[color,transform] duration-150 ease-out hover:text-foreground active:scale-[0.97] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring motion-reduce:transition-none motion-reduce:active:scale-100 before:absolute before:-inset-y-3 before:-inset-x-2"
-        >
-          Hide
-        </button>
-      </div>
-      <WorkingMemoryInspectorBody
-        state={query.data}
-        threadStatus={thread?.status ?? null}
-      />
-    </div>
-  );
-}
-
 export default definePluginApp((app) => {
   app.slots.experimental_threadContextItem({
     id: "working-memory",
@@ -755,7 +1024,6 @@ export default definePluginApp((app) => {
     banner: {
       summary: FreehandBannerSummary,
       action: FreehandBannerAction,
-      details: FreehandBannerDetails,
     },
     card: {
       row: FreehandCardRow,
