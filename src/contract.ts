@@ -2,7 +2,8 @@ import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 export const ANTIGRAVITY_AUTO_COMPACT_CEILING = 512_000;
-export const DEFAULT_CHECKPOINT_THRESHOLD = "65%";
+export const DEFAULT_CHECKPOINT_THRESHOLD = "400k";
+export const DEFAULT_CHECKPOINT_TOKENS = 400_000;
 export const METER_SOFT_CUE_PERCENT = 65;
 export const METER_URGENT_CUE_PERCENT = 80;
 
@@ -302,8 +303,8 @@ export function getMeterCueBand(
   if (usedTokens <= 0) return 0;
   const parsed =
     parseCheckpointThreshold(checkpointThreshold) ?? {
-      kind: "percent" as const,
-      percent: METER_SOFT_CUE_PERCENT,
+      kind: "tokens" as const,
+      tokens: DEFAULT_CHECKPOINT_TOKENS,
     };
   if (parsed.kind === "off") return 0;
 

@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3";
 import {
   DEFAULT_CHECKPOINT_THRESHOLD,
-  METER_SOFT_CUE_PERCENT,
+  DEFAULT_CHECKPOINT_TOKENS,
   formatCompactTokens,
   parseCheckpointThreshold,
 } from "./contract.js";
@@ -15,8 +15,8 @@ export function buildStandingContract(
 ): string {
   const parsed =
     parseCheckpointThreshold(checkpointThreshold) ?? {
-      kind: "percent" as const,
-      percent: METER_SOFT_CUE_PERCENT,
+      kind: "tokens" as const,
+      tokens: DEFAULT_CHECKPOINT_TOKENS,
     };
 
   let policyLine: string;

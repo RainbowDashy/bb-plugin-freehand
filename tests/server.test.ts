@@ -316,8 +316,8 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
     expect(frontierCfg.instructions).toContain("freehand_recall({ query, offset? })");
     expect(frontierCfg.instructions).toContain("next_step");
     expect(frontierCfg.instructions).toContain("auto-compaction");
-    expect(frontierCfg.instructions).toContain("~65%");
-    expect(frontierCfg.instructions).toContain("~80%");
+    expect(frontierCfg.instructions).toContain("Past ~400k tokens");
+    expect(frontierCfg.instructions).toContain("past ~480k tokens");
 
     // Small models get recall only by default
     for (const model of ["claude-haiku-4-5", "gemini-2.5-flash", "gpt-4o-mini", "luna-fast"]) {
@@ -1838,6 +1838,18 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
     expect(parseCheckpointThreshold("100%")).toBeNull();
     expect(parseCheckpointThreshold("5k")).toBeNull();
     expect(parseCheckpointThreshold("invalid")).toBeNull();
+
+    // Percentage threshold ("65%")
+    const pctSrv = await setupServer({ settings: { checkpointThreshold: "65%" } });
+    disposers.push(() => pctSrv.harness.lifecycle.dispose());
+    const pctCfg = await pctSrv.harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: { id: "thr_pct", title: "Pct", parentThreadId: null, sourceThreadId: null },
+        provider: { id: "antigravity-plus", model: "gemini-4-neon" },
+      }),
+    );
+    expect(pctCfg.instructions).toContain("~65%");
+    expect(pctCfg.instructions).toContain("~80%");
 
     // Token-count threshold ("400k")
     const tokSrv = await setupServer({ settings: { checkpointThreshold: "400k" } });

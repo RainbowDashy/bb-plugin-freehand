@@ -316,12 +316,12 @@ export default async function plugin(bb: BbPluginApi) {
     checkpointThreshold: {
       type: "string",
       label: "Checkpoint cue threshold",
-      description: 'Percentage of auto-compact ceiling ("65%"), token target ("400k"), or "off".',
+      description: 'Token target ("400k"), percentage of auto-compact ceiling ("65%"), or "off".',
       experimental_schema: z
         .string()
         .refine(
           (val) => parseCheckpointThreshold(val) !== null,
-          'Use a percentage like "65%" (10%-95%), a token count like "400k" (10k-10M), or "off".',
+          'Use a token count like "400k" (10k-10M), a percentage like "65%" (10%-95%), or "off".',
         ),
       default: DEFAULT_CHECKPOINT_THRESHOLD,
     },

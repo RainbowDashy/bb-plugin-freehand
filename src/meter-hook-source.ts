@@ -22,7 +22,8 @@ function computeCachePercent(cachedInputTokens, usedTokens) {
     : 0;
 }
 
-const DEFAULT_CHECKPOINT_THRESHOLD = "65%";
+const DEFAULT_CHECKPOINT_THRESHOLD = "400k";
+const DEFAULT_CHECKPOINT_TOKENS = 400_000;
 const METER_SOFT_CUE_PERCENT = 65;
 const METER_URGENT_CUE_PERCENT = 80;
 
@@ -61,7 +62,7 @@ function getMeterCueBand(usedTokens, effectiveCeilingTokens, checkpointThreshold
   const parsed =
     parseCheckpointThreshold(
       checkpointThreshold !== undefined ? checkpointThreshold : DEFAULT_CHECKPOINT_THRESHOLD,
-    ) || { kind: "percent", percent: METER_SOFT_CUE_PERCENT };
+    ) || { kind: "tokens", tokens: DEFAULT_CHECKPOINT_TOKENS };
   if (parsed.kind === "off") return 0;
 
   if (parsed.kind === "percent") {

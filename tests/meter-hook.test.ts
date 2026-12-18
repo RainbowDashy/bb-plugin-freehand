@@ -208,64 +208,64 @@ describe("meter-hook.mjs subprocess execution", () => {
       .systemMessage.systemMessage;
     expect(t2Line).toContain("[meter] step 4");
 
-    // Crossing 65% ceiling emits soft checkpoint cue even with <20k delta and <interval steps.
+    // Crossing default 400k threshold emits soft checkpoint cue even with <20k delta and <interval steps.
     writeSession("agy_multi", {
       providerId: "antigravity-plus",
       modelContextWindow: 1_048_576,
       effectiveCeilingTokens: 512_000,
-      usedTokens: 325_000, // 63%
-      cachedInputTokens: 300_000,
+      usedTokens: 390_000, // 76%, below 400k default
+      cachedInputTokens: 360_000,
       checkpointCount: 0,
       meterStepInterval: 5,
     });
-    // Jump from 100k -> 325k triggers 20k spike (63% -> still no cue).
-    const pre65 = runHook(hookPath, { conversationId: "agy_multi", invocationNum: 2 });
-    const pre65Line = (pre65.injectSteps as Array<{ systemMessage: { systemMessage: string } }>)[0]!
+    // Jump from 100k -> 390k triggers 20k spike (below 400k -> still no cue).
+    const pre400k = runHook(hookPath, { conversationId: "agy_multi", invocationNum: 2 });
+    const pre400kLine = (pre400k.injectSteps as Array<{ systemMessage: { systemMessage: string } }>)[0]!
       .systemMessage.systemMessage;
-    expect(pre65Line).toContain("(63%, 1.05M max)");
-    expect(pre65Line).not.toContain("freehand_checkpoint");
+    expect(pre400kLine).toContain("(76%, 1.05M max)");
+    expect(pre400kLine).not.toContain("freehand_checkpoint");
 
-    // Small +10k step crosses 65% (335k / 512k = 65%) -> immediate cue band transition emit!
+    // Small +10k step crosses 400k default -> immediate cue band transition emit!
     writeSession("agy_multi", {
       providerId: "antigravity-plus",
       modelContextWindow: 1_048_576,
       effectiveCeilingTokens: 512_000,
-      usedTokens: 335_000,
-      cachedInputTokens: 310_000,
+      usedTokens: 400_000,
+      cachedInputTokens: 370_000,
       checkpointCount: 0,
       meterStepInterval: 5,
     });
-    const at65 = runHook(hookPath, { conversationId: "agy_multi", invocationNum: 3 });
-    const at65Line = (at65.injectSteps as Array<{ systemMessage: { systemMessage: string } }>)[0]!
+    const at400k = runHook(hookPath, { conversationId: "agy_multi", invocationNum: 3 });
+    const at400kLine = (at400k.injectSteps as Array<{ systemMessage: { systemMessage: string } }>)[0]!
       .systemMessage.systemMessage;
-    expect(at65Line).toContain("call freehand_checkpoint at next clean boundary");
+    expect(at400kLine).toContain("call freehand_checkpoint at next clean boundary");
 
-    // Another small +10k step at 67% stays in band 1 -> silent until cadence/spike/80%.
+    // Another small +10k step at 410k stays in band 1 -> silent until cadence/spike/urgent.
     writeSession("agy_multi", {
       providerId: "antigravity-plus",
       modelContextWindow: 1_048_576,
       effectiveCeilingTokens: 512_000,
-      usedTokens: 345_000,
-      cachedInputTokens: 320_000,
+      usedTokens: 410_000,
+      cachedInputTokens: 380_000,
       checkpointCount: 0,
       meterStepInterval: 5,
     });
     expect(runHook(hookPath, { conversationId: "agy_multi", invocationNum: 4 })).toEqual({});
 
-    // Crossing 80% (415k / 512k = 81%) emits urgent checkpoint cue.
+    // Crossing urgent ceiling (465k / 512k = 91%, clamped to 90% of 512k = 460.8k) emits urgent checkpoint cue.
     writeSession("agy_multi", {
       providerId: "antigravity-plus",
       modelContextWindow: 1_048_576,
       effectiveCeilingTokens: 512_000,
-      usedTokens: 415_000,
-      cachedInputTokens: 390_000,
+      usedTokens: 465_000,
+      cachedInputTokens: 430_000,
       checkpointCount: 0,
       meterStepInterval: 5,
     });
-    const at81 = runHook(hookPath, { conversationId: "agy_multi", invocationNum: 5 });
-    const at81Line = (at81.injectSteps as Array<{ systemMessage: { systemMessage: string } }>)[0]!
+    const atUrgent = runHook(hookPath, { conversationId: "agy_multi", invocationNum: 5 });
+    const atUrgentLine = (atUrgent.injectSteps as Array<{ systemMessage: { systemMessage: string } }>)[0]!
       .systemMessage.systemMessage;
-    expect(at81Line).toContain("nearing auto-compact — call freehand_checkpoint before new work");
+    expect(atUrgentLine).toContain("nearing auto-compact — call freehand_checkpoint before new work");
 
     // Side chats / small models / unattached sessions (canCheckpoint: false) omit the cue even at 85%.
     writeSession("agy_readonly", {
