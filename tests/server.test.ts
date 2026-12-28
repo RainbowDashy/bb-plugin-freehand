@@ -42,6 +42,9 @@ interface TestEnv {
     string,
     "pending" | "starting" | "active" | "idle" | "stopping" | "error"
   >;
+  sourceThreadIdById: Map<string, string | null>;
+  failThreadGetIds: Set<string>;
+  onEventsList?: (threadId: string) => void | Promise<void>;
   pluginMetadataByThread: Map<string, Record<string, unknown>>;
   nextQueueId: number;
   deletedQueuedIds: Array<{ threadId: string; queuedMessageId: string }>;
@@ -67,6 +70,8 @@ async function setupServer(options?: {
     backgroundTasks: [],
     queuedMessages: [],
     threadStatusById: new Map(),
+    sourceThreadIdById: new Map(),
+    failThreadGetIds: new Set(),
     pluginMetadataByThread: new Map(),
     nextQueueId: 1,
     deletedQueuedIds: [],
@@ -177,14 +182,21 @@ async function setupServer(options?: {
         },
       },
       threads: {
-        get: async ({ threadId }) =>
-          makeThreadResponse({
+        get: async ({ threadId }) => {
+          if (env.failThreadGetIds.has(threadId)) {
+            throw new Error(`Transient lookup failure for ${threadId}`);
+          }
+          const sourceThreadId = env.sourceThreadIdById.get(threadId) ?? null;
+          return makeThreadResponse({
             id: threadId,
             projectId: "proj_1",
             environmentId: "env_1",
             providerId: "antigravity-plus",
             status: env.threadStatusById.get(threadId) ?? "idle",
-          }),
+            sourceThreadId,
+            originKind: sourceThreadId ? "fork" : null,
+          });
+        },
         getPluginMetadata: async ({ threadId }) =>
           ({ metadata: env.pluginMetadataByThread.get(threadId) ?? {} }) as never,
         updatePluginMetadata: async ({ threadId, set }) => {
@@ -239,6 +251,9 @@ async function setupServer(options?: {
         },
         events: {
           list: async ({ threadId, afterSeq, order, types, limit }) => {
+            if (env.onEventsList) {
+              await env.onEventsList(threadId);
+            }
             let list = [...(env.eventsByThread.get(threadId) ?? [])];
             if (afterSeq !== undefined) {
               const cursor = Number(afterSeq);
@@ -2039,5 +2054,720 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
     );
     expect(String(autoRes)).toContain("Checkpoint #2 staged with auto-continue.");
     expect(String(autoRes)).toContain("short status line");
+  });
+
+  it("carries over checkpoints on fork regardless of UI, copied-event, or thread.created ordering and protects source sessions", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    // Set up thr_src with CP #1 and CP #2.
+    await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: { id: "thr_src", title: "Source", parentThreadId: null, sourceThreadId: null },
+        provider: { id: "antigravity-plus", model: "gemini-4-neon" },
+      }),
+    );
+    env.pushEvent("thr_src", {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_src_1" },
+    } as never);
+    env.pushEvent("thr_src", {
+      scope: { kind: "thread" },
+      type: "thread/contextWindowUsage/updated",
+      data: {
+        providerThreadId: "prov_src_1",
+        contextWindowUsage: {
+          usedTokens: 180_000,
+          modelContextWindow: 1_048_576,
+          estimated: false,
+        },
+      },
+    } as never);
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { pinned: "Preserve public API", brief: "CP1: baseline audit complete." },
+      { threadId: "thr_src", projectId: "proj_1" },
+    );
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "thr_src", projectId: "proj_1", environmentId: "env_1" }),
+      lastAssistantText: "Audit done.",
+    });
+
+    env.pushEvent("thr_src", {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_src_2" },
+    } as never);
+    env.pushEvent("thr_src", {
+      scope: { kind: "thread" },
+      type: "thread/contextWindowUsage/updated",
+      data: {
+        providerThreadId: "prov_src_2",
+        contextWindowUsage: {
+          usedTokens: 220_000,
+          modelContextWindow: 1_048_576,
+          estimated: false,
+        },
+      },
+    } as never);
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "CP2: implementation ready for rollout." },
+      { threadId: "thr_src", projectId: "proj_1" },
+    );
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "thr_src", projectId: "proj_1", environmentId: "env_1" }),
+      lastAssistantText: "Implementation ready.",
+    });
+
+    // 1. UI opens forked thread (getThreadState) BEFORE configure() or thread.created.
+    env.sourceThreadIdById.set("thr_fork_ui", "thr_src");
+    env.threadStatusById.set("thr_fork_ui", "starting");
+
+    const uiBeforeCfg = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_fork_ui" }),
+    );
+    expect(uiBeforeCfg.activeMemory).toBe(true);
+    expect(uiBeforeCfg.checkpointCount).toBe(2);
+    expect(uiBeforeCfg.pinned).toBe("Preserve public API");
+    expect(uiBeforeCfg.brief).toBe("CP2: implementation ready for rollout.");
+    expect(uiBeforeCfg.checkpoints.map((cp) => cp.cpNumber)).toEqual([1, 2]);
+    expect(uiBeforeCfg.sessionToolsState).toBe("pending");
+
+    const uiForkCfg = await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: {
+          id: "thr_fork_ui",
+          title: "(1) Source",
+          parentThreadId: null,
+          sourceThreadId: "thr_src",
+        },
+        origin: { kind: "fork", pluginId: null },
+        provider: { id: "antigravity-plus", model: "gemini-4-neon" },
+      }),
+    );
+    expect(uiForkCfg.tools.map((t) => t.name)).toEqual([
+      "freehand_checkpoint",
+      "freehand_recall",
+    ]);
+    expect(uiForkCfg.instructions).toContain("Preserve public API");
+    expect(uiForkCfg.instructions).toContain("CP2: implementation ready for rollout.");
+
+    env.threadStatusById.set("thr_fork_ui", "idle");
+    const uiAfterCfg = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_fork_ui" }),
+    );
+    expect(uiAfterCfg.sessionToolsState).toBe("attached");
+
+    // Forgetting working memory on the fork must not re-clone from source on later configure() calls.
+    await harness.behavior.callRpc("forgetWorkingMemory", { threadId: "thr_fork_ui" });
+    const uiAfterForgetCfg = await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: {
+          id: "thr_fork_ui",
+          title: "(1) Source",
+          parentThreadId: null,
+          sourceThreadId: "thr_src",
+        },
+        origin: { kind: "fork", pluginId: null },
+        provider: { id: "antigravity-plus", model: "gemini-4-neon" },
+      }),
+    );
+    expect(uiAfterForgetCfg.instructions).not.toContain("CP2: implementation ready for rollout.");
+    const uiAfterForget = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_fork_ui" }),
+    );
+    expect(uiAfterForget.activeMemory).toBe(false);
+    expect(uiAfterForget.checkpoints.map((cp) => cp.cpNumber)).toEqual([1, 2]);
+
+    // 2. Copied fork history events arrive via experimental_thread.events BEFORE configure().
+    env.sourceThreadIdById.set("thr_fork_ev", "thr_src");
+    env.threadStatusById.set("thr_fork_ev", "starting");
+    env.hostCalls.length = 0;
+
+    // Simulate BB's copyForkSourceHistory copying source turn/started (with source providerThreadId),
+    // historical tool calls, and historical compaction before the fork opens its own session.
+    env.pushEvent("thr_fork_ev", {
+      scope: { kind: "turn", turnId: "t_hist_1" },
+      type: "turn/started",
+      data: { providerThreadId: "prov_src_2", turnId: "t_hist_1" },
+    } as never);
+    for (let i = 1; i <= 5; i++) {
+      env.pushEvent("thr_fork_ev", {
+        scope: { kind: "turn", turnId: "t_hist_1" },
+        type: "item/completed",
+        data: {
+          item: {
+            type: "commandExecution",
+            id: `cmd_hist_${i}`,
+            command: `echo copied-history-${i}`,
+            cwd: "/repo",
+            status: "completed",
+            exitCode: 0,
+            aggregatedOutput: `copied-history-${i}`,
+          },
+        },
+      } as never);
+    }
+    env.pushEvent("thr_fork_ev", {
+      scope: { kind: "thread" },
+      type: "thread/compacted",
+      data: { providerThreadId: "prov_src_2" },
+    } as never);
+    // Defensive: historical clear and foreign-owned usage events before fork's own session
+    // must not wipe inherited working memory or hijack thr_src's host session.
+    env.pushEvent("thr_fork_ev", {
+      scope: { kind: "thread" },
+      type: "thread/context/cleared",
+      data: { providerThreadId: "prov_src_2" },
+    } as never);
+    env.pushEvent("thr_fork_ev", {
+      scope: { kind: "thread" },
+      type: "thread/contextWindowUsage/updated",
+      data: {
+        providerThreadId: "prov_src_2",
+        contextWindowUsage: {
+          usedTokens: 210_000,
+          modelContextWindow: 1_048_576,
+          estimated: false,
+        },
+      },
+    } as never);
+
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_fork_ev",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+        status: "starting",
+        sourceThreadId: "thr_src",
+        originKind: "fork",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+
+    // Must NOT steal or overwrite the source thread's host session file.
+    expect(
+      env.hostCalls.filter(
+        (c) =>
+          c.method === "writeSession" &&
+          (c.input as { providerThreadId?: string }).providerThreadId === "prov_src_2",
+      ),
+    ).toEqual([]);
+
+    // Still starting without its own session -> must report "pending", not false "unattached".
+    const evBeforeCfg = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_fork_ev" }),
+    );
+    expect(evBeforeCfg.activeMemory).toBe(true);
+    expect(evBeforeCfg.checkpointCount).toBe(2);
+    expect(evBeforeCfg.brief).toBe("CP2: implementation ready for rollout.");
+    expect(evBeforeCfg.sessionToolsState).toBe("pending");
+
+    const evForkCfg = await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: {
+          id: "thr_fork_ev",
+          title: "(2) Source",
+          parentThreadId: null,
+          sourceThreadId: "thr_src",
+        },
+        origin: { kind: "fork", pluginId: null },
+        provider: { id: "antigravity-plus", model: "gemini-4-neon" },
+      }),
+    );
+    expect(evForkCfg.instructions).toContain("CP2: implementation ready for rollout.");
+
+    // Copied history is searchable via freehand_recall, but does NOT satisfy the fork's minimum-work floor.
+    const recalledHist = String(
+      await harness.behavior.callAgentTool(
+        "freehand_recall",
+        { query: "copied-history-3" },
+        { threadId: "thr_fork_ev", projectId: "proj_1" },
+      ),
+    );
+    expect(recalledHist).toContain("copied-history-3");
+
+    const earlyAutoCp = await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Too early on fork", next_step: "Loop" },
+      { threadId: "thr_fork_ev", projectId: "proj_1" },
+    );
+    expect(earlyAutoCp).toMatchObject({ isError: true });
+
+    // Once the fork's own provider session starts, writeSession targets the fork's session with CP #2.
+    env.pushEvent("thr_fork_ev", {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_fork_ev_1" },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_fork_ev",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+        status: "idle",
+        sourceThreadId: "thr_src",
+        originKind: "fork",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+    const forkSessionWrite = [...env.hostCalls]
+      .reverse()
+      .find((c) => c.method === "writeSession");
+    expect(forkSessionWrite?.input).toMatchObject({
+      providerThreadId: "prov_fork_ev_1",
+      session: {
+        threadId: "thr_fork_ev",
+        checkpointCount: 2,
+        compactionGen: 0,
+        canCheckpoint: true,
+      },
+    });
+
+    // 3. Idle fork with copied history must report "pending" (not false "unattached"),
+    //    and deleting it before its own session starts must never delete the source session file.
+    env.sourceThreadIdById.set("thr_fork_idle_del", "thr_src");
+    env.threadStatusById.set("thr_fork_idle_del", "idle");
+    env.pushEvent("thr_fork_idle_del", {
+      scope: { kind: "turn", turnId: "t_hist_del" },
+      type: "turn/started",
+      data: { providerThreadId: "prov_src_2", turnId: "t_hist_del" },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_fork_idle_del",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+        status: "idle",
+        sourceThreadId: "thr_src",
+        originKind: "fork",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+    const idleForkState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_fork_idle_del" }),
+    );
+    expect(idleForkState.activeMemory).toBe(true);
+    expect(idleForkState.checkpointCount).toBe(2);
+    expect(idleForkState.sessionToolsState).toBe("pending");
+
+    env.hostCalls.length = 0;
+    await harness.behavior.emitThreadEvent("thread.deleted", {
+      thread: makeThreadResponse({
+        id: "thr_fork_idle_del",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        sourceThreadId: "thr_src",
+        originKind: "fork",
+      }),
+    });
+    expect(env.hostCalls.filter((c) => c.method === "deleteSession")).toEqual([]);
+
+    // 4. thread.created enables immediate fork-of-a-fork inheritance and advances to CP #3 cleanly.
+    env.sourceThreadIdById.set("thr_fork_a", "thr_src");
+    env.sourceThreadIdById.set("thr_fork_b", "thr_fork_a");
+    await harness.behavior.emitThreadEvent("thread.created", {
+      thread: makeThreadResponse({
+        id: "thr_fork_a",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+        status: "pending",
+        sourceThreadId: "thr_src",
+        originKind: "fork",
+      }),
+    });
+    await harness.behavior.emitThreadEvent("thread.created", {
+      thread: makeThreadResponse({
+        id: "thr_fork_b",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+        status: "pending",
+        sourceThreadId: "thr_fork_a",
+        originKind: "fork",
+      }),
+    });
+
+    const forkBCfg = await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: {
+          id: "thr_fork_b",
+          title: "(1) (1) Source",
+          parentThreadId: null,
+          sourceThreadId: "thr_fork_a",
+        },
+        origin: { kind: "fork", pluginId: null },
+        provider: { id: "antigravity-plus", model: "gemini-4-neon" },
+      }),
+    );
+    expect(forkBCfg.instructions).toContain("Preserve public API");
+    expect(forkBCfg.instructions).toContain("CP2: implementation ready for rollout.");
+
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "CP3: diverged branch work." },
+      { threadId: "thr_fork_b", projectId: "proj_1" },
+    );
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_fork_b",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        sourceThreadId: "thr_fork_a",
+        originKind: "fork",
+      }),
+      lastAssistantText: "Branch checkpointed.",
+    });
+    const forkBState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_fork_b" }),
+    );
+    expect(forkBState.checkpointCount).toBe(3);
+    expect(forkBState.checkpoints.map((cp) => cp.cpNumber)).toEqual([1, 2, 3]);
+
+    // 5. Side-chat fork still gets read-only recall even if thread.created runs before configure().
+    env.sourceThreadIdById.set("thr_side_race", "thr_src");
+    await harness.behavior.emitThreadEvent("thread.created", {
+      thread: makeThreadResponse({
+        id: "thr_side_race",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+        status: "pending",
+        sourceThreadId: "thr_src",
+        originKind: "fork",
+        originPluginId: "side-chat",
+      }),
+    });
+    const sideRaceCfg = await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: {
+          id: "thr_side_race",
+          title: "Side",
+          parentThreadId: null,
+          sourceThreadId: "thr_src",
+        },
+        origin: { kind: "fork", pluginId: "side-chat" },
+        provider: { id: "antigravity-plus", model: "gemini-4-neon" },
+      }),
+    );
+    expect(sideRaceCfg.tools.map((t) => t.name)).toEqual(["freehand_recall"]);
+    expect(sideRaceCfg.instructions).toContain("Preserve public API");
+    expect(sideRaceCfg.instructions).toContain("CP2: implementation ready for rollout.");
+    expect(sideRaceCfg.instructions).not.toContain("freehand_checkpoint");
+  });
+
+  it("handles review edge cases: concurrent sync+configure, disabled forks, placeholder recovery, post-session clear, turn.failed fork lookup, and shared-session deletion", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    // Source thread with CP #1.
+    await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: { id: "thr_src2", title: "Source 2", parentThreadId: null, sourceThreadId: null },
+        provider: { id: "antigravity-plus", model: "gemini-4-neon" },
+      }),
+    );
+    env.pushEvent("thr_src2", {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_src2_1" },
+    } as never);
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { pinned: "Keep invariants", brief: "CP1 brief on src2." },
+      { threadId: "thr_src2", projectId: "proj_1" },
+    );
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: "thr_src2", projectId: "proj_1", environmentId: "env_1" }),
+      lastAssistantText: "Done.",
+    });
+
+    // 1. Concurrent configure() during await listThreadEventsAfter() must NOT be clobbered
+    //    (preserves last_model and live session state).
+    env.sourceThreadIdById.set("thr_fork_conc", "thr_src2");
+    env.pushEvent("thr_fork_conc", {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_fork_conc" },
+    } as never);
+    let firedConcurrentConfigure = false;
+    env.onEventsList = async (tid) => {
+      if (tid === "thr_fork_conc" && !firedConcurrentConfigure) {
+        firedConcurrentConfigure = true;
+        await harness.behavior.resolveAgentConfiguration(
+          makePluginAgentConfigurationContext({
+            thread: {
+              id: "thr_fork_conc",
+              title: "Fork conc",
+              parentThreadId: null,
+              sourceThreadId: "thr_src2",
+            },
+            origin: { kind: "fork", pluginId: null },
+            provider: { id: "antigravity-plus", model: "gemini-4-neon" },
+          }),
+        );
+      }
+    };
+    env.hostCalls.length = 0;
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_fork_conc",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+        sourceThreadId: "thr_src2",
+        originKind: "fork",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+    env.onEventsList = undefined;
+
+    const concWrite = [...env.hostCalls]
+      .reverse()
+      .find(
+        (c) =>
+          c.method === "writeSession" &&
+          (c.input as { providerThreadId?: string }).providerThreadId === "prov_fork_conc",
+      );
+    expect(concWrite?.input).toMatchObject({
+      providerThreadId: "prov_fork_conc",
+      session: { model: "gemini-4-neon", checkpointCount: 1, canCheckpoint: true },
+    });
+
+    // Post-session manual clear on the fork wipes active memory and must NOT resurrect on configure().
+    env.pushEvent("thr_fork_conc", {
+      scope: { kind: "thread" },
+      type: "thread/context/cleared",
+      data: { providerThreadId: "prov_fork_conc" },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_fork_conc",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+        sourceThreadId: "thr_src2",
+        originKind: "fork",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+    const afterManualClearCfg = await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: {
+          id: "thr_fork_conc",
+          title: "Fork conc",
+          parentThreadId: null,
+          sourceThreadId: "thr_src2",
+        },
+        origin: { kind: "fork", pluginId: null },
+        provider: { id: "antigravity-plus", model: "gemini-4-neon" },
+      }),
+    );
+    expect(afterManualClearCfg.instructions).not.toContain("CP1 brief on src2.");
+
+    // 2. Disabled fork (pluginMetadata.enabled === false) persists enabled=0 across thread.created + configure(),
+    //    blocks host session writes, and skips turn.failed overflow recovery.
+    env.sourceThreadIdById.set("thr_fork_disabled", "thr_src2");
+    env.pluginMetadataByThread.set("thr_fork_disabled", { enabled: false });
+    await harness.behavior.emitThreadEvent("thread.created", {
+      thread: makeThreadResponse({
+        id: "thr_fork_disabled",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+        status: "pending",
+        sourceThreadId: "thr_src2",
+        originKind: "fork",
+      }),
+    });
+    const disabledCfg = await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: {
+          id: "thr_fork_disabled",
+          title: "Disabled fork",
+          parentThreadId: null,
+          sourceThreadId: "thr_src2",
+        },
+        origin: { kind: "fork", pluginId: null },
+        provider: { id: "antigravity-plus", model: "gemini-4-neon" },
+        pluginMetadata: { enabled: false },
+      }),
+    );
+    expect(disabledCfg.tools).toEqual([]);
+
+    env.hostCalls.length = 0;
+    env.pushEvent("thr_fork_disabled", {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_fork_disabled" },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_fork_disabled",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+        sourceThreadId: "thr_src2",
+        originKind: "fork",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+    expect(
+      env.hostCalls.filter(
+        (c) =>
+          c.method === "writeSession" &&
+          (c.input as { providerThreadId?: string }).providerThreadId === "prov_fork_disabled",
+      ),
+    ).toEqual([]);
+
+    env.callOrder.length = 0;
+    await harness.behavior.emitThreadEvent(
+      "turn.failed",
+      makeTurnFailedEvent({
+        threadId: "thr_fork_disabled",
+        requestId: "req_disabled",
+        errorInfo: { category: "context-window-exceeded", message: "too long" } as never,
+      }),
+    );
+    expect(env.callOrder).not.toContain("clearContext:thr_fork_disabled");
+
+    // 3. Transient threads.get failure + freehand_recall preserves "unknown" placeholder sentinel
+    //    so a subsequent configure() still recovers carried-over checkpoints.
+    env.sourceThreadIdById.set("thr_fork_placeholder", "thr_src2");
+    env.failThreadGetIds.add("thr_fork_placeholder");
+    await harness.behavior.callAgentTool(
+      "freehand_recall",
+      { query: "checkpoint" },
+      { threadId: "thr_fork_placeholder", projectId: "proj_1" },
+    );
+    env.failThreadGetIds.delete("thr_fork_placeholder");
+
+    const recoveredCfg = await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: {
+          id: "thr_fork_placeholder",
+          title: "Recovered fork",
+          parentThreadId: null,
+          sourceThreadId: "thr_src2",
+        },
+        origin: { kind: "fork", pluginId: null },
+        provider: { id: "antigravity-plus", model: "gemini-4-neon" },
+      }),
+    );
+    expect(recoveredCfg.instructions).toContain("Keep invariants");
+    expect(recoveredCfg.instructions).toContain("CP1 brief on src2.");
+
+    // 4. Same-batch copied + live events: copied history is ignored while live events after
+    //    thread/identity count toward toolCallsSinceClear.
+    env.sourceThreadIdById.set("thr_fork_batch", "thr_src2");
+    env.pushEvent("thr_fork_batch", {
+      scope: { kind: "turn", turnId: "t_c1" },
+      type: "turn/started",
+      data: { providerThreadId: "prov_src2_1", turnId: "t_c1" },
+    } as never);
+    env.pushEvent("thr_fork_batch", {
+      scope: { kind: "thread" },
+      type: "thread/context/cleared",
+      data: { providerThreadId: "prov_src2_1" },
+    } as never);
+    env.pushEvent("thr_fork_batch", {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_fork_batch" },
+    } as never);
+    for (let i = 1; i <= 4; i++) {
+      env.pushEvent("thr_fork_batch", {
+        scope: { kind: "turn", turnId: "t_live_1" },
+        type: "item/completed",
+        data: {
+          item: {
+            type: "commandExecution",
+            id: `cmd_live_${i}`,
+            command: `echo live-${i}`,
+            cwd: "/repo",
+            status: "completed",
+            exitCode: 0,
+            aggregatedOutput: `live-${i}`,
+          },
+        },
+      } as never);
+    }
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_fork_batch",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+        sourceThreadId: "thr_src2",
+        originKind: "fork",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+    const batchState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_fork_batch" }),
+    );
+    expect(batchState.activeMemory).toBe(true);
+    expect(batchState.brief).toBe("CP1 brief on src2.");
+    // 4 live tool calls after thread/identity satisfy the minimum-work floor for next_step.
+    const batchCp = await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "CP2 after live work", next_step: "Continue" },
+      { threadId: "thr_fork_batch", projectId: "proj_1" },
+    );
+    expect(String(batchCp)).toContain("Checkpoint #2 staged with auto-continue.");
+
+    // 5. turn.failed on an unseen fork fetches sourceThreadId and recovers as CP #2 (preserving CP #1).
+    env.sourceThreadIdById.set("thr_fork_overflow", "thr_src2");
+    await harness.behavior.emitThreadEvent(
+      "turn.failed",
+      makeTurnFailedEvent({
+        threadId: "thr_fork_overflow",
+        requestId: "req_ovf",
+        errorInfo: { category: "context-window-exceeded", message: "overflow" } as never,
+      }),
+    );
+    const ovfState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_fork_overflow" }),
+    );
+    expect(ovfState.checkpointCount).toBe(2);
+    expect(ovfState.checkpoints.map((cp) => cp.cpNumber)).toEqual([1, 2]);
+    expect(ovfState.pinned).toBe("Keep invariants");
+
+    // 6. thread.deleted stillShared guard: when two threads share a root_provider_thread_id,
+    //    deleting the first must NOT delete the host session; deleting the last DOES.
+    for (const tid of ["thr_shared_a", "thr_shared_b"]) {
+      env.pushEvent(tid, {
+        scope: { kind: "thread" },
+        type: "thread/identity",
+        data: { providerThreadId: "prov_shared_1" },
+      } as never);
+      await harness.behavior.emitThreadEvent("experimental_thread.events", {
+        thread: makeThreadResponse({
+          id: tid,
+          projectId: "proj_1",
+          environmentId: "env_1",
+          providerId: "antigravity-plus",
+        }),
+        sequence: env.nextSeq - 1,
+      });
+    }
+    env.hostCalls.length = 0;
+    await harness.behavior.emitThreadEvent("thread.deleted", {
+      thread: makeThreadResponse({ id: "thr_shared_a", projectId: "proj_1", environmentId: "env_1" }),
+    });
+    expect(env.hostCalls.filter((c) => c.method === "deleteSession")).toEqual([]);
+
+    await harness.behavior.emitThreadEvent("thread.deleted", {
+      thread: makeThreadResponse({ id: "thr_shared_b", projectId: "proj_1", environmentId: "env_1" }),
+    });
+    expect(env.hostCalls.filter((c) => c.method === "deleteSession")).toMatchObject([
+      { method: "deleteSession", input: { providerThreadId: "prov_shared_1" }, hostId: "host_1" },
+    ]);
   });
 });

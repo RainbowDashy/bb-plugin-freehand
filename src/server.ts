@@ -105,6 +105,7 @@ interface ThreadStateRow {
   project_id: string;
   host_id: string | null;
   provider_id: string | null;
+  source_thread_id: string | null;
   root_provider_thread_id: string | null;
   enabled: number;
   active_memory: number;
@@ -498,108 +499,13 @@ export default async function plugin(bb: BbPluginApi) {
     model?: string | null;
     enabled?: boolean;
     configuredTools?: 0 | 1 | 2;
+    sourceThreadId?: string | null;
   }): ThreadStateRow {
-    const existing = getThreadState(db, params.threadId);
     const now = Date.now();
-    if (existing) {
-      const nextHost = params.hostId !== undefined ? params.hostId : existing.host_id;
-      const nextProvider =
-        params.providerId !== undefined ? params.providerId : existing.provider_id;
-      const nextModel = params.model !== undefined ? params.model : existing.last_model;
-      const nextEnabled =
-        params.enabled !== undefined ? (params.enabled ? 1 : 0) : existing.enabled;
-      const nextConfiguredTools =
-        params.configuredTools !== undefined
-          ? params.configuredTools
-          : existing.configured_tools;
-
-      if (
-        nextHost !== existing.host_id ||
-        nextProvider !== existing.provider_id ||
-        nextModel !== existing.last_model ||
-        nextEnabled !== existing.enabled ||
-        nextConfiguredTools !== existing.configured_tools
-      ) {
-        db.prepare(
-          `UPDATE thread_state
-           SET host_id = ?, provider_id = ?, last_model = ?, enabled = ?, configured_tools = ?, updated_at_ms = ?
-           WHERE thread_id = ?`,
-        ).run(
-          nextHost,
-          nextProvider,
-          nextModel,
-          nextEnabled,
-          nextConfiguredTools,
-          now,
-          params.threadId,
-        );
-        return getThreadState(db, params.threadId)!;
-      }
-      return existing;
-    }
-
-    db.prepare(
-      `INSERT INTO thread_state (
-         thread_id, project_id, host_id, provider_id, enabled, last_model, configured_tools, updated_at_ms
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      params.threadId,
-      params.projectId,
-      params.hostId ?? null,
-      params.providerId ?? null,
-      (params.enabled ?? currentSettings.enabledByDefault) ? 1 : 0,
-      params.model ?? null,
-      params.configuredTools ?? 0,
-      now,
-    );
-    return getThreadState(db, params.threadId)!;
-  }
-
-  function cloneFromSourceThreadSync(params: {
-    threadId: string;
-    sourceThreadId: string;
-    projectId: string;
-    hostId: string | null;
-    providerId: string | null;
-    model: string | null;
-    enabled: boolean;
-    configuredTools: 0 | 1 | 2;
-  }): ThreadStateRow | undefined {
-    const source = getThreadState(db, params.sourceThreadId);
-    if (!source) return undefined;
-
-    const now = Date.now();
-    const copyTx = db.transaction(() => {
-      db.prepare(
-        `INSERT OR IGNORE INTO thread_state (
-           thread_id, project_id, host_id, provider_id, enabled,
-           active_memory, pinned, brief, mechanical_footer, checkpoint_count,
-           applied_at_clear_seq, auto_continue_chain, overflow_recovered_since_idle,
-           pending_checkpoint, last_indexed_seq, last_used_tokens, last_cached_tokens,
-           context_window_tokens, auto_compact_tokens, compaction_gen, turn_started_at_ms,
-           last_model, tool_calls_since_clear, configured_tools, updated_at_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, ?, ?, 0, 0, ?, 0, ?, ?)`,
-      ).run(
-        params.threadId,
-        params.projectId,
-        params.hostId,
-        params.providerId,
-        params.enabled ? 1 : 0,
-        source.active_memory,
-        source.pinned,
-        source.brief,
-        source.mechanical_footer,
-        source.checkpoint_count,
-        source.context_window_tokens,
-        source.auto_compact_tokens,
-        params.model,
-        params.configuredTools,
-        now,
-      );
-
+    const copyCheckpointsFrom = (sourceThreadId: string): void => {
       const sourceCps = db
         .prepare(`SELECT * FROM checkpoints WHERE thread_id = ? ORDER BY cp_number ASC`)
-        .all(params.sourceThreadId) as CheckpointRow[];
+        .all(sourceThreadId) as CheckpointRow[];
       const insertCp = db.prepare(
         `INSERT OR IGNORE INTO checkpoints (
            thread_id, cp_number, created_at_ms, staged_at_seq, clear_seq,
@@ -621,10 +527,158 @@ export default async function plugin(bb: BbPluginApi) {
           cp.trigger_kind,
         );
       }
+    };
+
+    const runTx = db.transaction((): ThreadStateRow => {
+      const existing = getThreadState(db, params.threadId);
+      if (existing) {
+        const nextProjectId =
+          existing.project_id === "unknown" && params.projectId !== "unknown"
+            ? params.projectId
+            : existing.project_id;
+        const nextHost = params.hostId ?? existing.host_id;
+        const nextProvider = params.providerId ?? existing.provider_id;
+        const nextModel = params.model ?? existing.last_model;
+        const nextEnabled =
+          params.enabled !== undefined ? (params.enabled ? 1 : 0) : existing.enabled;
+        const nextConfiguredTools =
+          params.configuredTools !== undefined
+            ? params.configuredTools
+            : existing.configured_tools;
+        const nextSourceThreadId =
+          existing.source_thread_id ?? params.sourceThreadId ?? null;
+
+        // Recover if an earlier fallback created an "unknown" placeholder before sourceThreadId was known.
+        if (
+          existing.project_id === "unknown" &&
+          existing.source_thread_id === null &&
+          existing.active_memory === 0 &&
+          existing.checkpoint_count === 0 &&
+          existing.applied_at_clear_seq === 0 &&
+          nextSourceThreadId !== null
+        ) {
+          const source = getThreadState(db, nextSourceThreadId);
+          if (source) {
+            db.prepare(
+              `UPDATE thread_state
+               SET project_id = ?, host_id = ?, provider_id = ?, source_thread_id = ?,
+                   last_model = ?, enabled = ?, configured_tools = ?,
+                   active_memory = ?, pinned = ?, brief = ?, mechanical_footer = ?,
+                   checkpoint_count = ?,
+                   context_window_tokens = COALESCE(context_window_tokens, ?),
+                   auto_compact_tokens = COALESCE(auto_compact_tokens, ?),
+                   updated_at_ms = ?
+               WHERE thread_id = ?`,
+            ).run(
+              nextProjectId,
+              nextHost,
+              nextProvider,
+              nextSourceThreadId,
+              nextModel,
+              nextEnabled,
+              nextConfiguredTools,
+              source.active_memory,
+              source.pinned,
+              source.brief,
+              source.mechanical_footer,
+              source.checkpoint_count,
+              source.context_window_tokens,
+              source.auto_compact_tokens,
+              now,
+              params.threadId,
+            );
+            copyCheckpointsFrom(nextSourceThreadId);
+            return getThreadState(db, params.threadId)!;
+          }
+        }
+
+        if (
+          nextProjectId !== existing.project_id ||
+          nextHost !== existing.host_id ||
+          nextProvider !== existing.provider_id ||
+          nextModel !== existing.last_model ||
+          nextEnabled !== existing.enabled ||
+          nextConfiguredTools !== existing.configured_tools ||
+          nextSourceThreadId !== existing.source_thread_id
+        ) {
+          db.prepare(
+            `UPDATE thread_state
+             SET project_id = ?, host_id = ?, provider_id = ?, source_thread_id = ?,
+                 last_model = ?, enabled = ?, configured_tools = ?, updated_at_ms = ?
+             WHERE thread_id = ?`,
+          ).run(
+            nextProjectId,
+            nextHost,
+            nextProvider,
+            nextSourceThreadId,
+            nextModel,
+            nextEnabled,
+            nextConfiguredTools,
+            now,
+            params.threadId,
+          );
+          return getThreadState(db, params.threadId)!;
+        }
+        return existing;
+      }
+
+      const sourceThreadId = params.sourceThreadId ?? null;
+      const source = sourceThreadId ? getThreadState(db, sourceThreadId) : undefined;
+      const enabledVal = (params.enabled ?? currentSettings.enabledByDefault) ? 1 : 0;
+      const configuredToolsVal = params.configuredTools ?? 0;
+
+      if (source && sourceThreadId) {
+        db.prepare(
+          `INSERT INTO thread_state (
+             thread_id, project_id, host_id, provider_id, source_thread_id, enabled,
+             active_memory, pinned, brief, mechanical_footer, checkpoint_count,
+             applied_at_clear_seq, auto_continue_chain, overflow_recovered_since_idle,
+             pending_checkpoint, last_indexed_seq, last_used_tokens, last_cached_tokens,
+             context_window_tokens, auto_compact_tokens, compaction_gen, turn_started_at_ms,
+             last_model, tool_calls_since_clear, configured_tools, updated_at_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, ?, ?, 0, 0, ?, 0, ?, ?)`,
+        ).run(
+          params.threadId,
+          params.projectId,
+          params.hostId ?? null,
+          params.providerId ?? null,
+          sourceThreadId,
+          enabledVal,
+          source.active_memory,
+          source.pinned,
+          source.brief,
+          source.mechanical_footer,
+          source.checkpoint_count,
+          source.context_window_tokens,
+          source.auto_compact_tokens,
+          params.model ?? null,
+          configuredToolsVal,
+          now,
+        );
+        copyCheckpointsFrom(sourceThreadId);
+        return getThreadState(db, params.threadId)!;
+      }
+
+      db.prepare(
+        `INSERT INTO thread_state (
+           thread_id, project_id, host_id, provider_id, source_thread_id, enabled,
+           last_model, configured_tools, updated_at_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        params.threadId,
+        params.projectId,
+        params.hostId ?? null,
+        params.providerId ?? null,
+        sourceThreadId,
+        enabledVal,
+        params.model ?? null,
+        configuredToolsVal,
+        now,
+      );
+      return getThreadState(db, params.threadId)!;
     });
 
-    copyTx();
-    return getThreadState(db, params.threadId);
+    return runTx();
   }
 
   async function refreshBlackholeState(): Promise<boolean> {
@@ -889,10 +943,17 @@ export default async function plugin(bb: BbPluginApi) {
     if (state.configured_tools === 1) {
       return "read_only";
     }
+    if (
+      threadStatus === "starting" &&
+      state.root_provider_thread_id === null &&
+      state.last_used_tokens === 0
+    ) {
+      return "pending";
+    }
     const hasObservedSession =
       state.root_provider_thread_id !== null ||
       state.last_used_tokens > 0 ||
-      state.last_indexed_seq > 0;
+      (state.source_thread_id === null && state.last_indexed_seq > 0);
     if (state.configured_tools === -1) {
       if (state.last_model !== null || state.checkpoint_count > 0) {
         const isSmall =
@@ -993,21 +1054,30 @@ export default async function plugin(bb: BbPluginApi) {
       ? await resolveEnvironmentInfo(thread.environmentId)
       : { path: null, hostId: state?.host_id ?? null };
 
+    const threadMetaEnabled = !state ? await getThreadMetadataEnabled(threadId) : undefined;
+
     if (thread) {
       state = ensureThreadStateRow({
         threadId: thread.id,
         projectId: thread.projectId,
         hostId: envInfo.hostId ?? state?.host_id ?? null,
         providerId: thread.providerId,
+        enabled: threadMetaEnabled,
+        sourceThreadId: thread.sourceThreadId,
       });
     } else if (!state) {
       state = ensureThreadStateRow({
         threadId,
         projectId: "unknown",
+        enabled: threadMetaEnabled,
       });
     }
 
     const allNew = await listThreadEventsAfter(bb, threadId, state.last_indexed_seq);
+
+    // Re-read after awaiting async I/O so synchronous configure() / message.dispatch updates
+    // (e.g. last_model, placeholder recovery, auto_continue_chain resets) are not clobbered.
+    state = getThreadState(db, threadId) ?? state;
 
     if (allNew.length === 0) {
       return { state, newEvents: [] };
@@ -1043,6 +1113,18 @@ export default async function plugin(bb: BbPluginApi) {
     let draftBrief = state.draft_brief;
     let draftAtSeq = state.draft_at_seq;
 
+    const isFork = state.source_thread_id !== null;
+    const isProviderSessionOwnedByOther = (providerThreadId: string): boolean =>
+      Boolean(
+        db
+          .prepare(
+            `SELECT 1 FROM thread_state
+             WHERE root_provider_thread_id = ? AND thread_id != ?
+             LIMIT 1`,
+          )
+          .get(providerThreadId, threadId),
+      );
+
     let sessionDirty = false;
     let discoveredNewProfileDir = false;
 
@@ -1059,15 +1141,33 @@ export default async function plugin(bb: BbPluginApi) {
         }
         case "turn/started": {
           if (!ev.data.parentToolCallId) {
-            turnStartedAtMs = ev.createdAt;
-            if (!rootProviderThreadId) {
+            if (isFork && !rootProviderThreadId) {
+              // BB copies historical turn/started rows from the source thread before the
+              // fork opens its own provider session; wait for the fork's own session events.
+              break;
+            }
+            if (
+              !rootProviderThreadId &&
+              ev.data.providerThreadId &&
+              !isProviderSessionOwnedByOther(ev.data.providerThreadId)
+            ) {
               rootProviderThreadId = ev.data.providerThreadId;
             }
-            sessionDirty = true;
+            if (rootProviderThreadId) {
+              turnStartedAtMs = ev.createdAt;
+              sessionDirty = true;
+            }
           }
           break;
         }
         case "thread/tokenUsage/updated": {
+          if (
+            !rootProviderThreadId &&
+            ev.data.providerThreadId &&
+            isProviderSessionOwnedByOther(ev.data.providerThreadId)
+          ) {
+            break;
+          }
           if (!rootProviderThreadId || ev.data.providerThreadId === rootProviderThreadId) {
             if (!rootProviderThreadId) {
               rootProviderThreadId = ev.data.providerThreadId;
@@ -1097,6 +1197,13 @@ export default async function plugin(bb: BbPluginApi) {
           break;
         }
         case "thread/contextWindowUsage/updated": {
+          if (
+            !rootProviderThreadId &&
+            ev.data.providerThreadId &&
+            isProviderSessionOwnedByOther(ev.data.providerThreadId)
+          ) {
+            break;
+          }
           if (!rootProviderThreadId || ev.data.providerThreadId === rootProviderThreadId) {
             if (!rootProviderThreadId) {
               rootProviderThreadId = ev.data.providerThreadId;
@@ -1128,6 +1235,9 @@ export default async function plugin(bb: BbPluginApi) {
           break;
         }
         case "thread/compacted": {
+          if (isFork && !rootProviderThreadId) {
+            break;
+          }
           if (!rootProviderThreadId || ev.data.providerThreadId === rootProviderThreadId) {
             compactionGen += 1;
             lastCachedTokens = 0;
@@ -1136,6 +1246,13 @@ export default async function plugin(bb: BbPluginApi) {
           break;
         }
         case "thread/context/cleared": {
+          if (isFork && !rootProviderThreadId) {
+            // Absorb any historical clear copied from the source thread without wiping
+            // carried-over working memory.
+            appliedAtClearSeq = Math.max(appliedAtClearSeq, ev.seq);
+            lastSessionBoundarySeq = Math.max(lastSessionBoundarySeq, ev.seq);
+            break;
+          }
           if (ev.seq > appliedAtClearSeq) {
             // Manual clear (e.g. `bb thread clear`): drop active working memory, keep recall checkpoints.
             activeMemory = 0;
@@ -1161,6 +1278,7 @@ export default async function plugin(bb: BbPluginApi) {
         case "item/completed": {
           const item = ev.data.item;
           if (
+            (!isFork || rootProviderThreadId !== null) &&
             !item.parentToolCallId &&
             (item.type === "commandExecution" ||
               item.type === "fileChange" ||
@@ -1663,14 +1781,23 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       const thread = await bb.sdk.threads.get({ threadId });
       threadStatus = thread.status;
-      if (!state) {
-        const envInfo = await resolveEnvironmentInfo(thread.environmentId);
+      state = getThreadState(db, threadId);
+      if (
+        !state ||
+        state.project_id === "unknown" ||
+        (state.source_thread_id === null && thread.sourceThreadId !== null) ||
+        (threadMetaEnabled !== undefined && state.enabled !== (threadMetaEnabled ? 1 : 0))
+      ) {
+        const envInfo = state?.host_id
+          ? { path: null, hostId: state.host_id }
+          : await resolveEnvironmentInfo(thread.environmentId);
         state = ensureThreadStateRow({
           threadId: thread.id,
           projectId: thread.projectId,
           hostId: envInfo.hostId,
           providerId: thread.providerId,
           enabled: threadMetaEnabled,
+          sourceThreadId: thread.sourceThreadId,
         });
       }
     } catch (err) {
@@ -1806,6 +1933,7 @@ export default async function plugin(bb: BbPluginApi) {
         projectId: thread.projectId,
         providerId: thread.providerId,
         enabled: threadMetaEnabled,
+        sourceThreadId: thread.sourceThreadId,
       });
 
       if (state.pending_checkpoint === 1) {
@@ -1930,8 +2058,12 @@ export default async function plugin(bb: BbPluginApi) {
       }
 
       return withThreadLock(threadId, async () => {
-        ensureThreadStateRow({ threadId, projectId, configuredTools: 2 });
-        const { state } = await syncThreadEvents(threadId);
+        const { state: synced } = await syncThreadEvents(threadId);
+        const state = ensureThreadStateRow({
+          threadId,
+          projectId: synced.project_id === "unknown" ? "unknown" : projectId,
+          configuredTools: 2,
+        });
 
         const stagedPinned = args.pinned !== undefined ? args.pinned : state.pinned;
         const stagedAtSeq = state.last_indexed_seq;
@@ -2055,14 +2187,19 @@ export default async function plugin(bb: BbPluginApi) {
     },
     parameters: freehandRecallParams,
     async execute(args, { threadId, projectId }) {
-      const existingBeforeRecall = getThreadState(db, threadId);
-      ensureThreadStateRow({
-        threadId,
-        projectId,
-        configuredTools:
-          existingBeforeRecall && existingBeforeRecall.configured_tools === 2 ? 2 : 1,
+      const state = await withThreadLock(threadId, async () => {
+        const { state: synced } = await syncThreadEvents(threadId);
+        const nextConfiguredTools: 1 | 2 = synced.configured_tools === 2 ? 2 : 1;
+        const updated = ensureThreadStateRow({
+          threadId,
+          projectId: synced.project_id === "unknown" ? "unknown" : projectId,
+          configuredTools: nextConfiguredTools,
+        });
+        if (synced.configured_tools !== updated.configured_tools) {
+          bb.rpc.experimental_invalidate([`freehand:thread:${threadId}`]);
+        }
+        return updated;
       });
-      const { state } = await withThreadLock(threadId, () => syncThreadEvents(threadId));
 
       let meterSuffix = "";
       if (!currentSettings.passiveMeterHooks) {
@@ -2100,13 +2237,14 @@ export default async function plugin(bb: BbPluginApi) {
 
   function registerSessionConfiguration(): void {
     bb.agents.configure((ctx) => {
-    let state = getThreadState(db, ctx.thread.id);
+    const previous = getThreadState(db, ctx.thread.id);
 
     if (isBlackholeRunning) {
-      if (state && state.configured_tools !== 0) {
+      if (previous && previous.configured_tools !== 0) {
         db.prepare(
           `UPDATE thread_state SET configured_tools = 0, updated_at_ms = ? WHERE thread_id = ?`,
         ).run(Date.now(), ctx.thread.id);
+        bb.rpc.experimental_invalidate([`freehand:thread:${ctx.thread.id}`]);
       }
       return { tools: [], skills: [] };
     }
@@ -2117,13 +2255,14 @@ export default async function plugin(bb: BbPluginApi) {
         : undefined;
 
     const effectiveEnabled =
-      metaEnabled ?? (state ? state.enabled === 1 : currentSettings.enabledByDefault);
+      metaEnabled ?? (previous ? previous.enabled === 1 : currentSettings.enabledByDefault);
 
     if (!effectiveEnabled) {
-      if (state && state.configured_tools !== 0) {
+      if (previous && (previous.configured_tools !== 0 || previous.enabled !== 0)) {
         db.prepare(
-          `UPDATE thread_state SET configured_tools = 0, updated_at_ms = ? WHERE thread_id = ?`,
+          `UPDATE thread_state SET enabled = 0, configured_tools = 0, updated_at_ms = ? WHERE thread_id = ?`,
         ).run(Date.now(), ctx.thread.id);
+        bb.rpc.experimental_invalidate([`freehand:thread:${ctx.thread.id}`]);
       }
       return { tools: [], skills: [] };
     }
@@ -2136,20 +2275,7 @@ export default async function plugin(bb: BbPluginApi) {
       SMALL_MODEL_RE.test(ctx.provider.model);
     const nextConfiguredTools: 1 | 2 = isSideChat || isSmallModel ? 1 : 2;
 
-    if (!state && ctx.thread.sourceThreadId) {
-      state = cloneFromSourceThreadSync({
-        threadId: ctx.thread.id,
-        sourceThreadId: ctx.thread.sourceThreadId,
-        projectId: ctx.project.id,
-        hostId: ctx.host?.id ?? null,
-        providerId: ctx.provider.id,
-        model: ctx.provider.model,
-        enabled: true,
-        configuredTools: nextConfiguredTools,
-      });
-    }
-
-    state = ensureThreadStateRow({
+    const state = ensureThreadStateRow({
       threadId: ctx.thread.id,
       projectId: ctx.project.id,
       hostId: ctx.host?.id ?? null,
@@ -2157,7 +2283,25 @@ export default async function plugin(bb: BbPluginApi) {
       model: ctx.provider.model,
       enabled: true,
       configuredTools: nextConfiguredTools,
+      sourceThreadId: ctx.thread.sourceThreadId,
     });
+
+    if (
+      !previous ||
+      previous.configured_tools !== state.configured_tools ||
+      previous.active_memory !== state.active_memory ||
+      previous.checkpoint_count !== state.checkpoint_count
+    ) {
+      bb.rpc.experimental_invalidate([`freehand:thread:${ctx.thread.id}`]);
+    }
+    if (
+      previous &&
+      previous.configured_tools !== state.configured_tools &&
+      state.root_provider_thread_id &&
+      state.host_id
+    ) {
+      void syncHostSession(state);
+    }
 
     if (isSideChat || isSmallModel) {
       const readOnlyMemory = buildConfiguredInstructions({
@@ -2229,6 +2373,7 @@ export default async function plugin(bb: BbPluginApi) {
         projectId: ctx.project.id,
         hostId: ctx.host?.id ?? null,
         providerId: ctx.thread.providerId,
+        sourceThreadId: ctx.thread.sourceThreadId,
       });
       db.prepare(
         `UPDATE thread_state
@@ -2244,7 +2389,18 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   function registerLifecycleEvents(): void {
-    bb.events.on("experimental_thread.events", async ({ thread }) => {
+    bb.events.on("thread.created", ({ thread }) => {
+    if (isBlackholeRunning || !thread.sourceThreadId) return;
+    ensureThreadStateRow({
+      threadId: thread.id,
+      projectId: thread.projectId,
+      providerId: thread.providerId,
+      sourceThreadId: thread.sourceThreadId,
+    });
+    bb.rpc.experimental_invalidate([`freehand:thread:${thread.id}`]);
+  });
+
+  bb.events.on("experimental_thread.events", async ({ thread }) => {
     if (isBlackholeRunning) return;
     await withThreadLock(thread.id, async () => {
       await syncThreadEvents(thread.id, thread);
@@ -2516,10 +2672,36 @@ export default async function plugin(bb: BbPluginApi) {
         return;
       }
 
-      const state = existing ?? ensureThreadStateRow({
-        threadId: event.threadId,
-        projectId: "unknown",
-      });
+      const threadMetaEnabled = await getThreadMetadataEnabled(event.threadId);
+      let state = getThreadState(db, event.threadId);
+      if (!state) {
+        try {
+          const thread = await bb.sdk.threads.get({ threadId: event.threadId });
+          const envInfo = await resolveEnvironmentInfo(thread.environmentId);
+          state = ensureThreadStateRow({
+            threadId: thread.id,
+            projectId: thread.projectId,
+            hostId: envInfo.hostId,
+            providerId: thread.providerId,
+            enabled: threadMetaEnabled,
+            sourceThreadId: thread.sourceThreadId,
+          });
+        } catch {
+          state = ensureThreadStateRow({
+            threadId: event.threadId,
+            projectId: "unknown",
+            enabled: threadMetaEnabled,
+          });
+        }
+      } else if (
+        threadMetaEnabled !== undefined &&
+        state.enabled !== (threadMetaEnabled ? 1 : 0)
+      ) {
+        db.prepare(
+          `UPDATE thread_state SET enabled = ?, updated_at_ms = ? WHERE thread_id = ?`,
+        ).run(threadMetaEnabled ? 1 : 0, Date.now(), event.threadId);
+        state = getThreadState(db, event.threadId)!;
+      }
 
       if (state.enabled !== 1 || state.overflow_recovered_since_idle !== 0) {
         bb.rpc.experimental_invalidate([`freehand:thread:${event.threadId}`]);
@@ -2551,18 +2733,25 @@ export default async function plugin(bb: BbPluginApi) {
       deleteTx();
 
       if (state?.host_id && state.root_provider_thread_id) {
-        void hostClient
-          .call(
-            "deleteSession",
-            { providerThreadId: state.root_provider_thread_id },
-            { hostId: state.host_id },
+        const stillShared = db
+          .prepare(
+            `SELECT 1 FROM thread_state WHERE root_provider_thread_id = ? LIMIT 1`,
           )
-          .catch((err) => {
-            // Offline hosts are swept by the 7-day TTL pass during syncHooks.
-            bb.log.debug(
-              `deleteSession skipped for ${thread.id}: ${err instanceof Error ? err.message : String(err)}`,
-            );
-          });
+          .get(state.root_provider_thread_id);
+        if (!stillShared) {
+          void hostClient
+            .call(
+              "deleteSession",
+              { providerThreadId: state.root_provider_thread_id },
+              { hostId: state.host_id },
+            )
+            .catch((err) => {
+              // Offline hosts are swept by the 7-day TTL pass during syncHooks.
+              bb.log.debug(
+                `deleteSession skipped for ${thread.id}: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            });
+        }
       }
       bb.rpc.experimental_invalidate([`freehand:thread:${thread.id}`]);
     });
