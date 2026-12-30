@@ -1079,6 +1079,40 @@ process.stdout.write(
         canCheckpoint: true,
         checkpointThreshold: "off",
       },
+      {
+        key: "parity_superseded_alert",
+        usedTokens: 200_000,
+        effectiveCeilingTokens: 512_000,
+        modelContextWindow: 1_048_576,
+        cachedInputTokens: 180_000,
+        checkpointCount: 2,
+        elapsedMs: 60_000,
+        canCheckpoint: true,
+        supersededAtSeq: 2761,
+      },
+      {
+        key: "parity_staged_wakeup_alert",
+        usedTokens: 200_000,
+        effectiveCeilingTokens: 512_000,
+        modelContextWindow: 1_048_576,
+        cachedInputTokens: 180_000,
+        checkpointCount: 2,
+        elapsedMs: 60_000,
+        canCheckpoint: true,
+        stagedAtSeq: 268,
+      },
+      {
+        key: "parity_readonly_ignores_alerts",
+        usedTokens: 200_000,
+        effectiveCeilingTokens: 512_000,
+        modelContextWindow: 1_048_576,
+        cachedInputTokens: 180_000,
+        checkpointCount: 2,
+        elapsedMs: 60_000,
+        canCheckpoint: false,
+        supersededAtSeq: 2761,
+        stagedAtSeq: 268,
+      },
     ];
 
     const driverLines: string[] = [
@@ -1091,6 +1125,8 @@ process.stdout.write(
       const canCheckpoint = "canCheckpoint" in c ? c.canCheckpoint : true;
       const checkpointThreshold =
         "checkpointThreshold" in c ? c.checkpointThreshold : undefined;
+      const stagedAtSeq = "stagedAtSeq" in c ? c.stagedAtSeq : undefined;
+      const supersededAtSeq = "supersededAtSeq" in c ? c.supersededAtSeq : undefined;
       writeSession(c.key, {
         providerId: "antigravity-plus",
         usedTokens: c.usedTokens,
@@ -1102,6 +1138,8 @@ process.stdout.write(
         meterStepInterval: 1,
         canCheckpoint,
         ...(checkpointThreshold !== undefined ? { checkpointThreshold } : {}),
+        ...(stagedAtSeq !== undefined ? { stagedAtSeq } : {}),
+        ...(supersededAtSeq !== undefined ? { supersededAtSeq } : {}),
       });
 
       const hookOut = runHook(hookPath, {
@@ -1122,6 +1160,8 @@ process.stdout.write(
         elapsedMs: c.elapsedMs,
         canCheckpoint,
         ...(checkpointThreshold !== undefined ? { checkpointThreshold } : {}),
+        ...(stagedAtSeq !== undefined ? { stagedAtSeq } : {}),
+        ...(supersededAtSeq !== undefined ? { supersededAtSeq } : {}),
       });
       expect(hookLine).toBe(expected);
 
@@ -1138,6 +1178,8 @@ process.stdout.write(
         meterStepInterval: 1,
         canCheckpoint,
         ...(checkpointThreshold !== undefined ? { checkpointThreshold } : {}),
+        ...(stagedAtSeq !== undefined ? { stagedAtSeq } : {}),
+        ...(supersededAtSeq !== undefined ? { supersededAtSeq } : {}),
       });
 
       driverLines.push(`{
@@ -1175,6 +1217,8 @@ process.stdout.write(
       const canCheckpoint = "canCheckpoint" in c ? c.canCheckpoint : true;
       const checkpointThreshold =
         "checkpointThreshold" in c ? c.checkpointThreshold : undefined;
+      const stagedAtSeq = "stagedAtSeq" in c ? c.stagedAtSeq : undefined;
+      const supersededAtSeq = "supersededAtSeq" in c ? c.supersededAtSeq : undefined;
       const expected = formatMeterLine({
         step: 1,
         usedTokens: c.usedTokens,
@@ -1185,8 +1229,104 @@ process.stdout.write(
         elapsedMs: c.elapsedMs,
         canCheckpoint,
         ...(checkpointThreshold !== undefined ? { checkpointThreshold } : {}),
+        ...(stagedAtSeq !== undefined ? { stagedAtSeq } : {}),
+        ...(supersededAtSeq !== undefined ? { supersededAtSeq } : {}),
       });
       expect(piResults[c.key]).toBe(expected);
+    }
+  });
+
+  it("bypasses step cadence once to surface superseded and post-stage wakeup checkpoint alerts", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-meter-alerts-"));
+    try {
+      const hookPath = path.join(tmpDir, "meter-hook.mjs");
+      const sessionsDir = path.join(tmpDir, "sessions");
+      fs.mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(hookPath, METER_HOOK_SOURCE, { mode: 0o700 });
+
+      const writeAlertSession = (overrides: Record<string, unknown> = {}) => {
+        fs.writeFileSync(
+          path.join(sessionsDir, "agy_alert.json"),
+          JSON.stringify({
+            threadId: "thr_alert",
+            providerId: "antigravity-plus",
+            model: "gemini-4-neon",
+            modelContextWindow: 1_048_576,
+            effectiveCeilingTokens: 512_000,
+            usedTokens: 200_000,
+            cachedInputTokens: 180_000,
+            checkpointCount: 2,
+            compactionGen: 0,
+            turnStartedAtMs: Date.now() - 60_000,
+            updatedAtMs: Date.now(),
+            meterStepInterval: 5,
+            ...overrides,
+          }),
+        );
+      };
+
+      // Initial emit via 20k spike from 0 -> 200k.
+      writeAlertSession();
+      const first = runHook(hookPath, { conversationId: "agy_alert", invocationNum: 1 });
+      expect((first as { injectSteps?: unknown[] }).injectSteps).toHaveLength(1);
+
+      // Next step is normally throttled (interval 5, 0 delta).
+      expect(runHook(hookPath, { conversationId: "agy_alert", invocationNum: 2 })).toEqual({});
+
+      // Superseded staged checkpoint forces immediate emit on the very next step, then stays quiet.
+      writeAlertSession({ supersededAtSeq: 2761 });
+      const superseded = runHook(hookPath, { conversationId: "agy_alert", invocationNum: 3 }) as {
+        injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }>;
+      };
+      const supLine = superseded.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+      expect(supLine).toContain(
+        "prior staged checkpoint was cancelled by queued input — re-call freehand_checkpoint now",
+      );
+      expect(runHook(hookPath, { conversationId: "agy_alert", invocationNum: 4 })).toEqual({});
+
+      // Post-stage wakeup reminder forces immediate emit once, then stays quiet.
+      writeAlertSession({ stagedAtSeq: 268, supersededAtSeq: null });
+      const staged = runHook(hookPath, { conversationId: "agy_alert", invocationNum: 5 }) as {
+        injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }>;
+      };
+      const stagedLine = staged.injectSteps?.[0]?.systemMessage?.systemMessage ?? "";
+      expect(stagedLine).toContain(
+        "checkpoint already staged — finish turn now or re-call freehand_checkpoint to refresh brief",
+      );
+      expect(runHook(hookPath, { conversationId: "agy_alert", invocationNum: 6 })).toEqual({});
+
+      // Clearing the alert resets deduplication state so a subsequent alert re-arms and fires again.
+      writeAlertSession({ stagedAtSeq: null, supersededAtSeq: null });
+      expect(runHook(hookPath, { conversationId: "agy_alert", invocationNum: 7 })).toEqual({});
+      writeAlertSession({ supersededAtSeq: 2884 });
+      const rearmed = runHook(hookPath, { conversationId: "agy_alert", invocationNum: 8 }) as {
+        injectSteps?: Array<{ systemMessage?: { systemMessage?: string } }>;
+      };
+      expect(rearmed.injectSteps?.[0]?.systemMessage?.systemMessage).toContain(
+        "prior staged checkpoint was cancelled by queued input — re-call freehand_checkpoint now",
+      );
+
+      // Read-only sessions (canCheckpoint: false) never bypass cadence or emit checkpoint alerts.
+      writeAlertSession({ canCheckpoint: false, supersededAtSeq: 2999, stagedAtSeq: 3000 });
+      expect(runHook(hookPath, { conversationId: "agy_alert", invocationNum: 9 })).toEqual({});
+
+      // formatMeterLine parity check.
+      expect(
+        formatMeterLine({
+          step: 3,
+          usedTokens: 200_000,
+          effectiveCeilingTokens: 512_000,
+          modelContextWindow: 1_048_576,
+          cachedInputTokens: 180_000,
+          checkpointCount: 2,
+          elapsedMs: 60_000,
+          supersededAtSeq: 2761,
+        }),
+      ).toContain(
+        "prior staged checkpoint was cancelled by queued input — re-call freehand_checkpoint now",
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

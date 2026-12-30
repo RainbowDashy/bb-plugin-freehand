@@ -101,6 +101,8 @@ function formatMeterLine({
   elapsedMs,
   canCheckpoint,
   checkpointThreshold,
+  stagedAtSeq,
+  supersededAtSeq,
 }) {
   const usedStr = formatCompactTokens(usedTokens);
   let ctxPart;
@@ -123,21 +125,26 @@ function formatMeterLine({
   }
 
   const cachePct = computeCachePercent(cachedInputTokens, usedTokens);
-  const cueBand =
-    canCheckpoint !== false
-      ? getMeterCueBand(usedTokens, effectiveCeilingTokens, checkpointThreshold)
-      : 0;
+  const checkpointEnabled = canCheckpoint !== false;
+  const superseded = checkpointEnabled && Number(supersededAtSeq ?? 0) > 0;
+  const staged = checkpointEnabled && Number(stagedAtSeq ?? 0) > 0;
+  const cueBand = checkpointEnabled
+    ? getMeterCueBand(usedTokens, effectiveCeilingTokens, checkpointThreshold)
+    : 0;
   const nearAutoCompact =
     effectiveCeilingTokens > 0 &&
     Math.round((usedTokens / effectiveCeilingTokens) * 100) >= METER_URGENT_CUE_PERCENT;
-  const cuePart =
-    cueBand === 2
-      ? nearAutoCompact
-        ? " | nearing auto-compact — call freehand_checkpoint before new work"
-        : " | past checkpoint target — call freehand_checkpoint before new work"
-      : cueBand === 1
-        ? " | call freehand_checkpoint at next clean boundary"
-        : "";
+  const cuePart = superseded
+    ? " | prior staged checkpoint was cancelled by queued input — re-call freehand_checkpoint now"
+    : staged
+      ? " | checkpoint already staged — finish turn now or re-call freehand_checkpoint to refresh brief"
+      : cueBand === 2
+        ? nearAutoCompact
+          ? " | nearing auto-compact — call freehand_checkpoint before new work"
+          : " | past checkpoint target — call freehand_checkpoint before new work"
+        : cueBand === 1
+          ? " | call freehand_checkpoint at next clean boundary"
+          : "";
 
   return (
     "[meter] step " +
@@ -152,6 +159,23 @@ function formatMeterLine({
     formatElapsed(elapsedMs) +
     cuePart
   );
+}
+
+function readCheckpointAlerts(session, meterState, canCheckpoint) {
+  const stagedAtSeq =
+    canCheckpoint && typeof session.stagedAtSeq === "number" && session.stagedAtSeq > 0
+      ? session.stagedAtSeq
+      : 0;
+  const supersededAtSeq =
+    canCheckpoint && typeof session.supersededAtSeq === "number" && session.supersededAtSeq > 0
+      ? session.supersededAtSeq
+      : 0;
+  if (stagedAtSeq === 0) meterState.lastStagedAtSeq = 0;
+  if (supersededAtSeq === 0) meterState.lastSupersededAtSeq = 0;
+  const alertForceEmit =
+    (supersededAtSeq > 0 && supersededAtSeq !== meterState.lastSupersededAtSeq) ||
+    (stagedAtSeq > 0 && stagedAtSeq !== meterState.lastStagedAtSeq);
+  return { stagedAtSeq, supersededAtSeq, alertForceEmit };
 }
 
 function isSafeSessionKey(key) {
@@ -174,6 +198,8 @@ function readMeterState(meterPath, compactionGen) {
     lastInvocationNum: -1,
     lastCueBand: 0,
     lastCueThreshold: "",
+    lastStagedAtSeq: 0,
+    lastSupersededAtSeq: 0,
     compactionGen,
   };
   try {
@@ -189,6 +215,8 @@ function readMeterState(meterPath, compactionGen) {
         lastInvocationNum: Number(parsed.lastInvocationNum ?? -1),
         lastCueBand: Number(parsed.lastCueBand ?? 0),
         lastCueThreshold: typeof parsed.lastCueThreshold === "string" ? parsed.lastCueThreshold : "",
+        lastStagedAtSeq: Number(parsed.lastStagedAtSeq ?? 0),
+        lastSupersededAtSeq: Number(parsed.lastSupersededAtSeq ?? 0),
         compactionGen,
       };
     }
@@ -495,13 +523,15 @@ function main() {
     meterState.stepsSinceEmit += stepDelta;
 
     const effectiveCeilingTokens = Number(session.effectiveCeilingTokens ?? 0);
+    const alerts = readCheckpointAlerts(session, meterState, canCheckpoint);
     const cueBand = canCheckpoint
       ? getMeterCueBand(estUsedTokens, effectiveCeilingTokens, checkpointThreshold)
       : 0;
     const shouldEmit =
       meterState.stepsSinceEmit >= interval ||
       estUsedTokens - meterState.lastEmittedTokens >= SPIKE_DELTA_TOKENS ||
-      cueBand > meterState.lastCueBand;
+      cueBand > meterState.lastCueBand ||
+      alerts.alertForceEmit;
 
     if (!shouldEmit) {
       writeMeterState(meterPath, meterState);
@@ -512,6 +542,8 @@ function main() {
     meterState.lastEmittedTokens = estUsedTokens;
     meterState.stepsSinceEmit = 0;
     meterState.lastCueBand = Math.max(meterState.lastCueBand, cueBand);
+    meterState.lastStagedAtSeq = alerts.stagedAtSeq;
+    meterState.lastSupersededAtSeq = alerts.supersededAtSeq;
     writeMeterState(meterPath, meterState);
 
     const meterLine = formatMeterLine({
@@ -524,6 +556,8 @@ function main() {
       elapsedMs,
       canCheckpoint,
       checkpointThreshold,
+      stagedAtSeq: alerts.stagedAtSeq,
+      supersededAtSeq: alerts.supersededAtSeq,
     });
 
     writeJson({
@@ -565,13 +599,15 @@ function main() {
 
     const estUsedTokens = base + meterState.pendingDeltaTokens;
     const effectiveCeilingTokens = Number(session.effectiveCeilingTokens ?? 0);
+    const alerts = readCheckpointAlerts(session, meterState, canCheckpoint);
     const cueBand = canCheckpoint
       ? getMeterCueBand(estUsedTokens, effectiveCeilingTokens, checkpointThreshold)
       : 0;
     const shouldEmit =
       meterState.stepsSinceEmit >= interval ||
       estUsedTokens - meterState.lastEmittedTokens >= SPIKE_DELTA_TOKENS ||
-      cueBand > meterState.lastCueBand;
+      cueBand > meterState.lastCueBand ||
+      alerts.alertForceEmit;
 
     if (!shouldEmit) {
       writeMeterState(meterPath, meterState);
@@ -582,6 +618,8 @@ function main() {
     meterState.stepsSinceEmit = 0;
     meterState.lastEmittedTokens = estUsedTokens;
     meterState.lastCueBand = Math.max(meterState.lastCueBand, cueBand);
+    meterState.lastStagedAtSeq = alerts.stagedAtSeq;
+    meterState.lastSupersededAtSeq = alerts.supersededAtSeq;
     writeMeterState(meterPath, meterState);
 
     const meterLine = formatMeterLine({
@@ -594,6 +632,8 @@ function main() {
       elapsedMs,
       canCheckpoint,
       checkpointThreshold,
+      stagedAtSeq: alerts.stagedAtSeq,
+      supersededAtSeq: alerts.supersededAtSeq,
     });
 
     writeJson({
@@ -635,13 +675,15 @@ function main() {
     }
   }
 
+  const alerts = readCheckpointAlerts(session, meterState, canCheckpoint);
   const cueBand = canCheckpoint
     ? getMeterCueBand(estUsedTokens, effectiveCeilingTokens, checkpointThreshold)
     : 0;
   const shouldEmit =
     meterState.stepsSinceEmit >= interval ||
     estUsedTokens - meterState.lastEmittedTokens >= SPIKE_DELTA_TOKENS ||
-    cueBand > meterState.lastCueBand;
+    cueBand > meterState.lastCueBand ||
+    alerts.alertForceEmit;
 
   if (!shouldEmit) {
     writeMeterState(meterPath, meterState);
@@ -652,6 +694,8 @@ function main() {
   meterState.stepsSinceEmit = 0;
   meterState.lastEmittedTokens = estUsedTokens;
   meterState.lastCueBand = Math.max(meterState.lastCueBand, cueBand);
+  meterState.lastStagedAtSeq = alerts.stagedAtSeq;
+  meterState.lastSupersededAtSeq = alerts.supersededAtSeq;
   writeMeterState(meterPath, meterState);
 
   const meterLine = formatMeterLine({
@@ -664,6 +708,8 @@ function main() {
     elapsedMs,
     canCheckpoint,
     checkpointThreshold,
+    stagedAtSeq: alerts.stagedAtSeq,
+    supersededAtSeq: alerts.supersededAtSeq,
   });
 
   writeJson({
@@ -958,13 +1004,15 @@ export default function bbFreehandMeterExtension(pi) {
         meterState.lastCueThreshold = checkpointThreshold;
         meterState.lastCueBand = 0;
       }
+      const alerts = readCheckpointAlerts(session, meterState, canCheckpoint);
       const cueBand = canCheckpoint
         ? getMeterCueBand(estUsedTokens, effectiveCeilingTokens, checkpointThreshold)
         : 0;
       const shouldEmit =
         meterState.stepsSinceEmit >= interval ||
         estUsedTokens - meterState.lastEmittedTokens >= SPIKE_DELTA_TOKENS ||
-        cueBand > meterState.lastCueBand;
+        cueBand > meterState.lastCueBand ||
+        alerts.alertForceEmit;
 
       if (!shouldEmit) {
         writeMeterState(meterPath, meterState);
@@ -974,6 +1022,8 @@ export default function bbFreehandMeterExtension(pi) {
       meterState.stepsSinceEmit = 0;
       meterState.lastEmittedTokens = estUsedTokens;
       meterState.lastCueBand = Math.max(meterState.lastCueBand, cueBand);
+      meterState.lastStagedAtSeq = alerts.stagedAtSeq;
+      meterState.lastSupersededAtSeq = alerts.supersededAtSeq;
       writeMeterState(meterPath, meterState);
 
       const startedAt =
@@ -992,6 +1042,8 @@ export default function bbFreehandMeterExtension(pi) {
         elapsedMs,
         canCheckpoint,
         checkpointThreshold,
+        stagedAtSeq: alerts.stagedAtSeq,
+        supersededAtSeq: alerts.supersededAtSeq,
       });
 
       const nextContent = Array.isArray(event.content)

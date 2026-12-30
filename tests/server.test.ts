@@ -250,7 +250,7 @@ async function setupServer(options?: {
           },
         },
         events: {
-          list: async ({ threadId, afterSeq, order, types, limit }) => {
+          list: async ({ threadId, afterSeq, beforeSeq, order, types, limit }) => {
             if (env.onEventsList) {
               await env.onEventsList(threadId);
             }
@@ -258,6 +258,10 @@ async function setupServer(options?: {
             if (afterSeq !== undefined) {
               const cursor = Number(afterSeq);
               list = list.filter((e) => e.seq > cursor);
+            }
+            if (beforeSeq !== undefined) {
+              const upper = Number(beforeSeq);
+              list = list.filter((e) => e.seq < upper);
             }
             if (types && types.length > 0) {
               const allowed = new Set(types);
@@ -2769,5 +2773,657 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
     expect(env.hostCalls.filter((c) => c.method === "deleteSession")).toMatchObject([
       { method: "deleteSession", input: { providerThreadId: "prov_shared_1" }, hostId: "host_1" },
     ]);
+  });
+
+  it("clears stale pending_checkpoint immediately on compaction, manual clear, or post-stage steer and syncs meter alerts", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    const dispatchHook = harness.inspection.registrations.hooks["message.dispatch"]!;
+
+    // 1. thread/compacted clears pending_checkpoint immediately and unblocks message.dispatch.
+    env.pushEvent("thr_cmp", {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_cmp" },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_cmp",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Staged before compaction" },
+      { threadId: "thr_cmp", projectId: "proj_1" },
+    );
+    expect(
+      await dispatchHook(
+        makeMessageDispatchHookContext({
+          thread: makeThreadResponse({ id: "thr_cmp", projectId: "proj_1" }),
+        }),
+      ),
+    ).toMatchObject({ action: "wait" });
+
+    env.pushEvent("thr_cmp", {
+      scope: { kind: "thread" },
+      type: "thread/compacted",
+      data: { providerThreadId: "prov_cmp" },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_cmp",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+    const cmpState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_cmp" }),
+    );
+    expect(cmpState.pendingCheckpoint).toBe(false);
+    expect(cmpState.lastCheckpointError).toContain("auto-compaction");
+    expect(
+      await dispatchHook(
+        makeMessageDispatchHookContext({
+          thread: makeThreadResponse({ id: "thr_cmp", projectId: "proj_1" }),
+        }),
+      ),
+    ).toEqual({ action: "proceed" });
+
+    // 2. Post-stage turn/input/accepted cancels pending_checkpoint right away and publishes supersededAtSeq.
+    env.pushEvent("thr_steer_live", {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_steer_live" },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_steer_live",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Staged before queued steer" },
+      { threadId: "thr_steer_live", projectId: "proj_1" },
+    );
+    const steerEv = env.pushEvent("thr_steer_live", {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "turn/input/accepted",
+      data: { clientRequestId: "creq_queued_1", providerThreadId: "prov_steer_live" },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_steer_live",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: steerEv.seq,
+    });
+    const steerState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_steer_live" }),
+    );
+    expect(steerState.pendingCheckpoint).toBe(false);
+    expect(steerState.lastCheckpointError).toContain("follow-up message");
+    const steerWrite = [...env.hostCalls]
+      .reverse()
+      .find(
+        (c) =>
+          c.method === "writeSession" &&
+          (c.input as { providerThreadId?: string }).providerThreadId === "prov_steer_live",
+      );
+    expect(steerWrite?.input).toMatchObject({
+      providerThreadId: "prov_steer_live",
+      session: { stagedAtSeq: null, supersededAtSeq: steerEv.seq },
+    });
+
+    // Re-staging clears supersededAtSeq in the host session snapshot.
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Re-staged after absorbing steer" },
+      { threadId: "thr_steer_live", projectId: "proj_1" },
+    );
+    const restagedWrite = [...env.hostCalls]
+      .reverse()
+      .find(
+        (c) =>
+          c.method === "writeSession" &&
+          (c.input as { providerThreadId?: string }).providerThreadId === "prov_steer_live",
+      );
+    expect(restagedWrite?.input).toMatchObject({
+      providerThreadId: "prov_steer_live",
+      session: { stagedAtSeq: null, supersededAtSeq: null },
+    });
+
+    // 3. Post-stage non-checkpoint command completion (turn-hold wakeup) publishes stagedAtSeq reminder,
+    //    whereas freehand_checkpoint's own toolCall completion does not.
+    const ownComplete = env.pushEvent("thr_steer_live", {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "item/completed",
+      data: {
+        providerThreadId: "prov_steer_live",
+        item: { type: "toolCall", id: "tc_cp", server: "bb", tool: "freehand_checkpoint", status: "completed" },
+      },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_steer_live",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: ownComplete.seq,
+    });
+    const afterOwnWrite = [...env.hostCalls]
+      .reverse()
+      .find(
+        (c) =>
+          c.method === "writeSession" &&
+          (c.input as { providerThreadId?: string }).providerThreadId === "prov_steer_live",
+      );
+    expect(afterOwnWrite?.input).toMatchObject({
+      session: { stagedAtSeq: null },
+    });
+
+    const bgDone = env.pushEvent("thr_steer_live", {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "item/completed",
+      data: {
+        providerThreadId: "prov_steer_live",
+        item: { type: "commandExecution", id: "cmd_bg", command: "cargo test", status: "completed" },
+      },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_steer_live",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: bgDone.seq,
+    });
+    const wakeupWrite = [...env.hostCalls]
+      .reverse()
+      .find(
+        (c) =>
+          c.method === "writeSession" &&
+          (c.input as { providerThreadId?: string }).providerThreadId === "prov_steer_live",
+      );
+    expect(wakeupWrite?.input).toMatchObject({
+      providerThreadId: "prov_steer_live",
+      session: { stagedAtSeq: bgDone.seq, supersededAtSeq: null },
+    });
+
+    // 4. Manual thread/context/cleared while staged clears pending_checkpoint and unblocks dispatch.
+    env.pushEvent("thr_steer_live", {
+      scope: { kind: "thread" },
+      type: "thread/context/cleared",
+      data: { providerThreadId: "prov_steer_live" },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_steer_live",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+    const clearedState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_steer_live" }),
+    );
+    expect(clearedState.pendingCheckpoint).toBe(false);
+    expect(
+      await dispatchHook(
+        makeMessageDispatchHookContext({
+          thread: makeThreadResponse({ id: "thr_steer_live", projectId: "proj_1" }),
+        }),
+      ),
+    ).toEqual({ action: "proceed" });
+  });
+
+  it("warns in freehand_checkpoint when unaccepted turn requests or open commands exist in the active turn", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    // Clean turn has no extra notes.
+    env.pushEvent("thr_clean", {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "turn/started",
+      data: { providerThreadId: "prov_clean" },
+    } as never);
+    const cleanOut = await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Clean stage" },
+      { threadId: "thr_clean", projectId: "proj_1" },
+    );
+    expect(String(cleanOut)).not.toContain("Note:");
+
+    // Active turn with 2 unaccepted mid-turn requests + 1 still-running command across >100 intervening events.
+    const tid = "thr_blockers";
+    env.pushEvent(tid, {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "turn/started",
+      data: { providerThreadId: "prov_blk" },
+    } as never);
+    env.pushEvent(tid, {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "turn/input/accepted",
+      data: { clientRequestId: "creq_initial", providerThreadId: "prov_blk" },
+    } as never);
+    env.pushEvent(tid, {
+      scope: { kind: "thread" },
+      type: "client/turn/requested",
+      data: { requestId: "creq_child_1", initiator: "system", input: [] },
+    } as never);
+    env.pushEvent(tid, {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "item/started",
+      data: {
+        providerThreadId: "prov_blk",
+        item: { type: "commandExecution", id: "cmd_open", command: "cargo test --workspace", status: "inProgress" },
+      },
+    } as never);
+    env.pushEvent(tid, {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "item/started",
+      data: {
+        providerThreadId: "prov_blk",
+        item: { type: "commandExecution", id: "cmd_done", command: "git status", status: "inProgress" },
+      },
+    } as never);
+    env.pushEvent(tid, {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "item/completed",
+      data: {
+        providerThreadId: "prov_blk",
+        item: { type: "commandExecution", id: "cmd_done", command: "git status", status: "completed" },
+      },
+    } as never);
+    for (let i = 0; i < 120; i++) {
+      env.pushEvent(tid, {
+        scope: { kind: "turn", turnId: "t1" },
+        type: "item/completed",
+        data: {
+          providerThreadId: "prov_blk",
+          item: { type: "agentMessage", id: `msg_${i}`, text: "step" },
+        },
+      } as never);
+    }
+    env.pushEvent(tid, {
+      scope: { kind: "thread" },
+      type: "client/turn/requested",
+      data: { requestId: "creq_tell_2", initiator: "agent", input: [] },
+    } as never);
+
+    const out = String(
+      await harness.behavior.callAgentTool(
+        "freehand_checkpoint",
+        { brief: "Staged with active blockers" },
+        { threadId: tid, projectId: "proj_1" },
+      ),
+    );
+    expect(out).toContain("Checkpoint #1 staged.");
+    expect(out).toContain("2 queued message(s) are already waiting in this turn");
+    expect(out).toContain("1 background command(s) are still running (cargo test --workspace)");
+    expect(out).not.toContain("git status");
+  });
+
+  it("handles rejected turns, long >500-item turns, subagent filtering, draft preservation, fork compaction, and alert cleanup across all exit paths", async () => {
+    const { harness, env } = await setupServer();
+    disposers.push(() => harness.lifecycle.dispose());
+
+    const lastWriteFor = (providerThreadId: string) =>
+      [...env.hostCalls]
+        .reverse()
+        .find(
+          (c) =>
+            c.method === "writeSession" &&
+            (c.input as { providerThreadId?: string }).providerThreadId === providerThreadId,
+        );
+
+    // 1. client/turn/rejected settles a requested turn; >500 item events do not falsely flag completed commands as open,
+    //    subagent open commands are ignored, and a recent open top-level command is still caught.
+    const longTid = "thr_long_turn";
+    env.pushEvent(longTid, {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "turn/started",
+      data: { providerThreadId: "prov_long" },
+    } as never);
+    env.pushEvent(longTid, {
+      scope: { kind: "thread" },
+      type: "client/turn/requested",
+      data: { requestId: "creq_rej_1", initiator: "agent", input: [] },
+    } as never);
+    env.pushEvent(longTid, {
+      scope: { kind: "thread" },
+      type: "client/turn/rejected",
+      data: { requestId: "creq_rej_1", reason: "active-turn-not-steerable", message: "rejected" },
+    } as never);
+    env.pushEvent(longTid, {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "item/started",
+      data: {
+        providerThreadId: "prov_long",
+        item: { type: "commandExecution", id: "cmd_early_sync", command: "npm run lint", status: "inProgress" },
+      },
+    } as never);
+    for (let i = 0; i < 300; i++) {
+      env.pushEvent(longTid, {
+        scope: { kind: "turn", turnId: "t1" },
+        type: "item/started",
+        data: {
+          providerThreadId: "prov_long",
+          item: { type: "toolCall", id: `tc_${i}`, server: "bb", tool: "read_file", status: "inProgress" },
+        },
+      } as never);
+      env.pushEvent(longTid, {
+        scope: { kind: "turn", turnId: "t1" },
+        type: "item/completed",
+        data: {
+          providerThreadId: "prov_long",
+          item: { type: "toolCall", id: `tc_${i}`, server: "bb", tool: "read_file", status: "completed" },
+        },
+      } as never);
+    }
+    env.pushEvent(longTid, {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "item/completed",
+      data: {
+        providerThreadId: "prov_long",
+        item: { type: "commandExecution", id: "cmd_early_sync", command: "npm run lint", status: "completed" },
+      },
+    } as never);
+    env.pushEvent(longTid, {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "item/started",
+      data: {
+        providerThreadId: "prov_long",
+        item: {
+          type: "commandExecution",
+          id: "cmd_subagent",
+          parentToolCallId: "sub_1",
+          command: "sleep 60",
+          status: "inProgress",
+        },
+      },
+    } as never);
+    env.pushEvent(longTid, {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "item/started",
+      data: {
+        providerThreadId: "prov_long",
+        item: { type: "commandExecution", id: "cmd_late_bg", command: "cargo build --release", status: "inProgress" },
+      },
+    } as never);
+
+    const longOut = String(
+      await harness.behavior.callAgentTool(
+        "freehand_checkpoint",
+        { brief: "Long turn stage" },
+        { threadId: longTid, projectId: "proj_1" },
+      ),
+    );
+    expect(longOut).not.toContain("queued message(s)");
+    expect(longOut).not.toContain("npm run lint");
+    expect(longOut).not.toContain("sleep 60");
+    expect(longOut).toContain("1 background command(s) are still running (cargo build --release)");
+
+    // 2. Foreign-session turn/input/accepted & subagent item/completed do not cancel/trigger parent alerts;
+    //    repeated top-level post-stage item/completed only bumps stagedAtSeq once (deduped).
+    env.pushEvent(longTid, {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_long" },
+    } as never);
+    env.pushEvent(longTid, {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "turn/input/accepted",
+      data: { clientRequestId: "creq_sub", providerThreadId: "prov_foreign_subagent" },
+    } as never);
+    env.pushEvent(longTid, {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "item/completed",
+      data: {
+        providerThreadId: "prov_long",
+        item: {
+          type: "commandExecution",
+          id: "cmd_subagent",
+          parentToolCallId: "sub_1",
+          command: "sleep 60",
+          status: "completed",
+        },
+      },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: longTid,
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+    const stillStaged = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: longTid }),
+    );
+    expect(stillStaged.pendingCheckpoint).toBe(true);
+    expect(lastWriteFor("prov_long")?.input).toMatchObject({
+      session: { stagedAtSeq: null, supersededAtSeq: null },
+    });
+
+    const firstWake = env.pushEvent(longTid, {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "item/completed",
+      data: {
+        providerThreadId: "prov_long",
+        item: { type: "commandExecution", id: "cmd_late_bg", command: "cargo build --release", status: "completed" },
+      },
+    } as never);
+    const secondWake = env.pushEvent(longTid, {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "item/completed",
+      data: {
+        providerThreadId: "prov_long",
+        item: { type: "fileChange", id: "fc_after", changes: [] },
+      },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: longTid,
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: secondWake.seq,
+    });
+    expect(lastWriteFor("prov_long")?.input).toMatchObject({
+      session: { stagedAtSeq: firstWake.seq, supersededAtSeq: null },
+    });
+
+    // forgetWorkingMemory clears stagedAtSeq on host disk as well.
+    await harness.behavior.callRpc("forgetWorkingMemory", { threadId: longTid });
+    expect(lastWriteFor("prov_long")?.input).toMatchObject({
+      session: { stagedAtSeq: null, supersededAtSeq: null },
+    });
+
+    // 3. Post-stage steer -> experimental_thread.settled (failed) clears supersededAtSeq on host disk;
+    //    draft_brief is preserved across steer/compaction and used by overflow recovery.
+    const failTid = "thr_steer_fail";
+    env.pushEvent(failTid, {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_sfail" },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: failTid,
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Preserved draft before steer" },
+      { threadId: failTid, projectId: "proj_1" },
+    );
+    const sEv = env.pushEvent(failTid, {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "turn/input/accepted",
+      data: { clientRequestId: "creq_sfail", providerThreadId: "prov_sfail" },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: failTid,
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: sEv.seq,
+    });
+    expect(lastWriteFor("prov_sfail")?.input).toMatchObject({
+      session: { supersededAtSeq: sEv.seq },
+    });
+
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: failTid, projectId: "proj_1", environmentId: "env_1", status: "error" }),
+      error: "boom",
+    });
+    expect(lastWriteFor("prov_sfail")?.input).toMatchObject({
+      session: { supersededAtSeq: null, stagedAtSeq: null },
+    });
+
+    // Overflow recovery after steer still finds the preserved draft_brief and clears alerts.
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Draft kept across steer for recovery" },
+      { threadId: failTid, projectId: "proj_1" },
+    );
+    const sEv2 = env.pushEvent(failTid, {
+      scope: { kind: "turn", turnId: "t2" },
+      type: "turn/input/accepted",
+      data: { clientRequestId: "creq_sfail_2", providerThreadId: "prov_sfail" },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: failTid,
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: sEv2.seq,
+    });
+    expect(lastWriteFor("prov_sfail")?.input).toMatchObject({
+      session: { supersededAtSeq: sEv2.seq },
+    });
+    await harness.behavior.emitThreadEvent(
+      "turn.failed",
+      makeTurnFailedEvent({
+        threadId: failTid,
+        requestId: "creq_ovf",
+        errorInfo: { category: "context-window-exceeded", message: "overflow" } as never,
+      }),
+    );
+    const recovered = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: failTid }),
+    );
+    expect(recovered.brief).toContain("Draft kept across steer for recovery");
+    expect(lastWriteFor("prov_sfail")?.input).toMatchObject({
+      session: { supersededAtSeq: null, stagedAtSeq: null },
+    });
+
+    // 4. thread.idle after post-stage steer (without re-staging) clears supersededAtSeq on host disk.
+    const idleTid = "thr_steer_idle";
+    env.pushEvent(idleTid, {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_sidle" },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: idleTid,
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Staged before idle" },
+      { threadId: idleTid, projectId: "proj_1" },
+    );
+    const sIdleEv = env.pushEvent(idleTid, {
+      scope: { kind: "turn", turnId: "t1" },
+      type: "turn/input/accepted",
+      data: { clientRequestId: "creq_sidle", providerThreadId: "prov_sidle" },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: idleTid,
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+      }),
+      sequence: sIdleEv.seq,
+    });
+    expect(lastWriteFor("prov_sidle")?.input).toMatchObject({
+      session: { supersededAtSeq: sIdleEv.seq },
+    });
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: idleTid, projectId: "proj_1", environmentId: "env_1" }),
+      lastAssistantText: "Done without re-staging",
+    });
+    expect(lastWriteFor("prov_sidle")?.input).toMatchObject({
+      session: { supersededAtSeq: null, stagedAtSeq: null },
+    });
+
+    // 5. Fork thread that stages before binding rootProviderThreadId still cancels on live thread/compacted.
+    env.sourceThreadIdById.set("thr_fork_cmp", "thr_src_noop");
+    await harness.behavior.emitThreadEvent("thread.created", {
+      thread: makeThreadResponse({
+        id: "thr_fork_cmp",
+        projectId: "proj_1",
+        providerId: "antigravity-plus",
+        sourceThreadId: "thr_src_noop",
+      }),
+    });
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Fork staged before identity" },
+      { threadId: "thr_fork_cmp", projectId: "proj_1" },
+    );
+    env.pushEvent("thr_fork_cmp", {
+      scope: { kind: "thread" },
+      type: "thread/compacted",
+      data: { providerThreadId: "prov_fork_cmp" },
+    } as never);
+    await harness.behavior.emitThreadEvent("experimental_thread.events", {
+      thread: makeThreadResponse({
+        id: "thr_fork_cmp",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        providerId: "antigravity-plus",
+        sourceThreadId: "thr_src_noop",
+      }),
+      sequence: env.nextSeq - 1,
+    });
+    const forkCmpState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_fork_cmp" }),
+    );
+    expect(forkCmpState.pendingCheckpoint).toBe(false);
+    expect(forkCmpState.lastCheckpointError).toContain("auto-compaction");
   });
 });

@@ -360,6 +360,8 @@ export default async function plugin(bb: BbPluginApi) {
   let envProfileDirsInflight: Promise<ScannedEnvProfileDirs> | null = null;
   let envProfileScanGen = 0;
   const recentCommandsByItemId = new Map<string, string>();
+  const supersededAtSeqByThread = new Map<string, number>();
+  const stagedReminderAtSeqByThread = new Map<string, number>();
   const sdkUnsubscribers: Array<() => void> = [];
 
   function rememberRecentCommand(itemId: string, command: string): void {
@@ -992,6 +994,11 @@ export default async function plugin(bb: BbPluginApi) {
       meterStepInterval: currentSettings.meterStepInterval,
       canCheckpoint: canCheckpointForState(state),
       checkpointThreshold: currentSettings.checkpointThreshold,
+      stagedAtSeq:
+        state.pending_checkpoint === 1
+          ? (stagedReminderAtSeqByThread.get(state.thread_id) ?? null)
+          : null,
+      supersededAtSeq: supersededAtSeqByThread.get(state.thread_id) ?? null,
     };
   }
 
@@ -1109,6 +1116,14 @@ export default async function plugin(bb: BbPluginApi) {
     let lastModel = state.last_model;
     let toolCallsSinceClear = state.tool_calls_since_clear;
     let lastCheckpointError = state.last_checkpoint_error;
+    let warmCheckpointRequested = state.warm_checkpoint_requested;
+    let pendingCheckpoint = state.pending_checkpoint;
+    let stagedForce = state.staged_force;
+    let stagedPinned = state.staged_pinned;
+    let stagedBrief = state.staged_brief;
+    let stagedNextStep = state.staged_next_step;
+    let stagedPausedNextStep = state.staged_paused_next_step;
+    let stagedAtSeq = state.staged_at_seq;
     let draftPinned = state.draft_pinned;
     let draftBrief = state.draft_brief;
     let draftAtSeq = state.draft_at_seq;
@@ -1126,7 +1141,25 @@ export default async function plugin(bb: BbPluginApi) {
       );
 
     let sessionDirty = false;
+    let stagedClearedInSync = false;
     let discoveredNewProfileDir = false;
+
+    const dropStagedInSync = (reason: string | null): void => {
+      pendingCheckpoint = 0;
+      warmCheckpointRequested = 0;
+      stagedForce = 0;
+      stagedPinned = null;
+      stagedBrief = null;
+      stagedNextStep = null;
+      stagedPausedNextStep = null;
+      stagedAtSeq = null;
+      stagedReminderAtSeqByThread.delete(threadId);
+      if (reason !== null) {
+        lastCheckpointError = reason;
+      }
+      stagedClearedInSync = true;
+      sessionDirty = true;
+    };
 
     for (const ev of allNew) {
       switch (ev.type) {
@@ -1155,6 +1188,7 @@ export default async function plugin(bb: BbPluginApi) {
             }
             if (rootProviderThreadId) {
               turnStartedAtMs = ev.createdAt;
+              supersededAtSeqByThread.delete(threadId);
               sessionDirty = true;
             }
           }
@@ -1235,18 +1269,49 @@ export default async function plugin(bb: BbPluginApi) {
           break;
         }
         case "thread/compacted": {
-          if (isFork && !rootProviderThreadId) {
+          if (isFork && !rootProviderThreadId && pendingCheckpoint !== 1) {
             break;
           }
           if (!rootProviderThreadId || ev.data.providerThreadId === rootProviderThreadId) {
             compactionGen += 1;
             lastCachedTokens = 0;
+            supersededAtSeqByThread.delete(threadId);
+            if (pendingCheckpoint === 1 && ev.seq > (stagedAtSeq ?? 0)) {
+              dropStagedInSync(
+                "Staged checkpoint cancelled because provider auto-compaction ran first.",
+              );
+            }
+            sessionDirty = true;
+          }
+          break;
+        }
+        case "turn/input/accepted": {
+          if (
+            pendingCheckpoint === 1 &&
+            !hasParentToolCallId(ev.data) &&
+            ev.seq > (stagedAtSeq ?? 0) &&
+            (!rootProviderThreadId ||
+              !ev.data.providerThreadId ||
+              ev.data.providerThreadId === rootProviderThreadId)
+          ) {
+            supersededAtSeqByThread.set(threadId, ev.seq);
+            dropStagedInSync(
+              "Staged checkpoint skipped because a follow-up message arrived before turn end.",
+            );
+          }
+          break;
+        }
+        case "system/thread/interrupted": {
+          if (pendingCheckpoint === 1 && ev.seq > (stagedAtSeq ?? 0)) {
+            supersededAtSeqByThread.delete(threadId);
+            dropStagedInSync("Staged checkpoint cancelled because the turn was interrupted.");
+          } else if (supersededAtSeqByThread.delete(threadId)) {
             sessionDirty = true;
           }
           break;
         }
         case "thread/context/cleared": {
-          if (isFork && !rootProviderThreadId) {
+          if (isFork && !rootProviderThreadId && pendingCheckpoint !== 1) {
             // Absorb any historical clear copied from the source thread without wiping
             // carried-over working memory.
             appliedAtClearSeq = Math.max(appliedAtClearSeq, ev.seq);
@@ -1271,6 +1336,10 @@ export default async function plugin(bb: BbPluginApi) {
             draftPinned = null;
             draftBrief = null;
             draftAtSeq = null;
+            supersededAtSeqByThread.delete(threadId);
+            if (pendingCheckpoint === 1) {
+              dropStagedInSync(null);
+            }
             sessionDirty = true;
           }
           break;
@@ -1278,7 +1347,7 @@ export default async function plugin(bb: BbPluginApi) {
         case "item/completed": {
           const item = ev.data.item;
           if (
-            (!isFork || rootProviderThreadId !== null) &&
+            (!isFork || rootProviderThreadId !== null || pendingCheckpoint === 1) &&
             !item.parentToolCallId &&
             (item.type === "commandExecution" ||
               item.type === "fileChange" ||
@@ -1289,6 +1358,19 @@ export default async function plugin(bb: BbPluginApi) {
               item.type === "delegation")
           ) {
             toolCallsSinceClear += 1;
+            const isCheckpointTool =
+              item.type === "toolCall" &&
+              (item.tool === "freehand_checkpoint" ||
+                item.tool.endsWith("_freehand_checkpoint"));
+            if (
+              pendingCheckpoint === 1 &&
+              !isCheckpointTool &&
+              ev.seq > (stagedAtSeq ?? 0) &&
+              !stagedReminderAtSeqByThread.has(threadId)
+            ) {
+              stagedReminderAtSeqByThread.set(threadId, ev.seq);
+              sessionDirty = true;
+            }
           }
           break;
         }
@@ -1367,6 +1449,14 @@ export default async function plugin(bb: BbPluginApi) {
            last_model = ?,
            tool_calls_since_clear = ?,
            last_checkpoint_error = ?,
+           warm_checkpoint_requested = ?,
+           pending_checkpoint = ?,
+           staged_force = ?,
+           staged_pinned = ?,
+           staged_brief = ?,
+           staged_next_step = ?,
+           staged_paused_next_step = ?,
+           staged_at_seq = ?,
            draft_pinned = ?,
            draft_brief = ?,
            draft_at_seq = ?,
@@ -1394,6 +1484,14 @@ export default async function plugin(bb: BbPluginApi) {
       lastModel,
       toolCallsSinceClear,
       lastCheckpointError,
+      warmCheckpointRequested,
+      pendingCheckpoint,
+      stagedForce,
+      stagedPinned,
+      stagedBrief,
+      stagedNextStep,
+      stagedPausedNextStep,
+      stagedAtSeq,
       draftPinned,
       draftBrief,
       draftAtSeq,
@@ -1404,6 +1502,10 @@ export default async function plugin(bb: BbPluginApi) {
     const updated = getThreadState(db, threadId)!;
     if (sessionDirty) {
       await syncHostSession(updated);
+    }
+    if (stagedClearedInSync) {
+      await bb.experimental_hooks.recheck("message.dispatch");
+      bb.rpc.experimental_invalidate([`freehand:thread:${threadId}`]);
     }
     if (discoveredNewProfileDir && updated.host_id && currentSettings.passiveMeterHooks) {
       void syncHooksForHost(updated.host_id, true).catch((err) => {
@@ -1425,6 +1527,110 @@ export default async function plugin(bb: BbPluginApi) {
     });
     const newest = clearEvents[0];
     return newest ? newest.seq : fallbackSeq;
+  }
+
+  async function inspectActiveTurnBlockers(threadId: string): Promise<{
+    pendingQueuedInputs: number;
+    openCommands: string[];
+  }> {
+    try {
+      const controlEvents = await bb.sdk.threads.events.list({
+        threadId,
+        order: "desc",
+        types: [
+          "turn/started",
+          "turn/completed",
+          "client/turn/requested",
+          "client/turn/rejected",
+          "turn/input/accepted",
+        ],
+        limit: 100,
+      });
+
+      const settledRequestIds = new Set<string>();
+      const pendingRequestIds = new Set<string>();
+      let turnStartSeq: number | null = null;
+
+      for (const ev of controlEvents) {
+        if (ev.type === "turn/completed") {
+          if (!hasParentToolCallId(ev.data)) break;
+          continue;
+        }
+        if (ev.type === "turn/started") {
+          if (!ev.data.parentToolCallId) {
+            turnStartSeq = ev.seq;
+            break;
+          }
+          continue;
+        }
+        if (ev.type === "turn/input/accepted") {
+          if (!hasParentToolCallId(ev.data) && ev.data.clientRequestId) {
+            settledRequestIds.add(ev.data.clientRequestId);
+          }
+          continue;
+        }
+        if (ev.type === "client/turn/rejected") {
+          if (ev.data.requestId) {
+            settledRequestIds.add(ev.data.requestId);
+          }
+          continue;
+        }
+        if (ev.type === "client/turn/requested") {
+          const rid = ev.data.requestId;
+          if (rid && !settledRequestIds.has(rid)) {
+            pendingRequestIds.add(rid);
+          }
+        }
+      }
+
+      const completedCommandIds = new Set<string>();
+      const openCommandMap = new Map<string, string>();
+      if (turnStartSeq !== null) {
+        let beforeSeq: number | undefined;
+        for (let pageIdx = 0; pageIdx < 20; pageIdx++) {
+          const page = await bb.sdk.threads.events.list({
+            threadId,
+            afterSeq: turnStartSeq,
+            ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+            order: "desc",
+            types: ["item/started", "item/completed"],
+            limit: 100,
+          });
+          if (page.length === 0) break;
+          for (const ev of page) {
+            if (ev.type === "item/completed" && ev.data.item.type === "commandExecution") {
+              completedCommandIds.add(ev.data.item.id);
+            } else if (
+              ev.type === "item/started" &&
+              ev.data.item.type === "commandExecution" &&
+              !ev.data.item.parentToolCallId &&
+              !completedCommandIds.has(ev.data.item.id)
+            ) {
+              openCommandMap.set(ev.data.item.id, ev.data.item.command);
+            }
+          }
+          const oldestSeq = page[page.length - 1]!.seq;
+          if (page.length < 100 || (beforeSeq !== undefined && oldestSeq >= beforeSeq)) break;
+          beforeSeq = oldestSeq;
+        }
+      }
+
+      const openCommands = Array.from(openCommandMap.values())
+        .reverse()
+        .map((cmd) => {
+          const singleLine = cmd.replace(/\s+/g, " ").trim();
+          return singleLine.length > 60 ? `${singleLine.slice(0, 57)}...` : singleLine;
+        });
+      return {
+        pendingQueuedInputs: pendingRequestIds.size,
+        openCommands,
+      };
+    } catch (err) {
+      bb.log.debug(
+        `inspectActiveTurnBlockers failed for ${threadId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return { pendingQueuedInputs: 0, openCommands: [] };
+    }
   }
 
   async function classifyActiveBackgroundTasks(
@@ -1723,6 +1929,8 @@ export default async function plugin(bb: BbPluginApi) {
     });
     commitTx();
 
+    supersededAtSeqByThread.delete(threadId);
+    stagedReminderAtSeqByThread.delete(threadId);
     const refreshedState = getThreadState(db, threadId)!;
     await syncHostSession(refreshedState);
 
@@ -2001,7 +2209,9 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
-  function forgetWorkingMemorySync(threadId: string): void {
+  function forgetWorkingMemorySync(threadId: string): boolean {
+    const hadSuperseded = supersededAtSeqByThread.delete(threadId);
+    const hadStagedReminder = stagedReminderAtSeqByThread.delete(threadId);
     db.prepare(
       `UPDATE thread_state
        SET active_memory = 0,
@@ -2023,11 +2233,18 @@ export default async function plugin(bb: BbPluginApi) {
            updated_at_ms = ?
        WHERE thread_id = ?`,
     ).run(Date.now(), threadId);
+    return hadSuperseded || hadStagedReminder;
   }
 
   async function forgetWorkingMemory(threadId: string): Promise<void> {
-    forgetWorkingMemorySync(threadId);
+    const hadAlert = forgetWorkingMemorySync(threadId);
     await cancelQueuedWarmCheckpoints(threadId);
+    if (hadAlert) {
+      const updated = getThreadState(db, threadId);
+      if (updated) {
+        await syncHostSession(updated);
+      }
+    }
     bb.rpc.experimental_invalidate([`freehand:thread:${threadId}`]);
   }
 
@@ -2158,18 +2375,45 @@ export default async function plugin(bb: BbPluginApi) {
           threadId,
         );
 
+        const hadSuperseded = supersededAtSeqByThread.delete(threadId);
+        const hadStagedReminder = stagedReminderAtSeqByThread.delete(threadId);
+        if (hadSuperseded || hadStagedReminder) {
+          const stagedRow = getThreadState(db, threadId);
+          if (stagedRow) {
+            await syncHostSession(stagedRow);
+          }
+        }
+
         bb.rpc.experimental_invalidate([`freehand:thread:${threadId}`]);
         const nextCpNum = state.checkpoint_count + 1;
+        const blockers = await inspectActiveTurnBlockers(threadId);
+        const notes: string[] = [];
+        if (blockers.pendingQueuedInputs > 0) {
+          notes.push(
+            `Note: ${blockers.pendingQueuedInputs} queued message(s) are already waiting in this turn and may wake you before the session resets; if woken, absorb them and re-call freehand_checkpoint immediately instead of starting new work.`,
+          );
+        }
+        if (blockers.openCommands.length > 0) {
+          const preview = blockers.openCommands.slice(0, 2).join("; ");
+          const extra =
+            blockers.openCommands.length > 2
+              ? ` (+${blockers.openCommands.length - 2} more)`
+              : "";
+          notes.push(
+            `Note: ${blockers.openCommands.length} background command(s) are still running (${preview}${extra}) and may hold this turn open until completion; if woken, finish promptly or re-call freehand_checkpoint.`,
+          );
+        }
+        const blockerSuffix = notes.length > 0 ? `\n\n${notes.join("\n")}` : "";
 
         if (hopCapped) {
-          return `Checkpoint #${nextCpNum} staged (unattended hop limit ${currentSettings.maxAutoCheckpoints} reached; planned next_step saved to footer and paused for user confirmation). Summarize status for the user and finish this turn now with no further tool calls.`;
+          return `Checkpoint #${nextCpNum} staged (unattended hop limit ${currentSettings.maxAutoCheckpoints} reached; planned next_step saved to footer and paused for user confirmation). Summarize status for the user and finish this turn now with no further tool calls.${blockerSuffix}`;
         }
 
         if (stagedNextStep) {
-          return `Checkpoint #${nextCpNum} staged with auto-continue. Finish this turn now with a short status line and make no further tool calls; BB will clear the session and start your next_step automatically.`;
+          return `Checkpoint #${nextCpNum} staged with auto-continue. Finish this turn now with a short status line and make no further tool calls; BB will clear the session and start your next_step automatically.${blockerSuffix}`;
         }
 
-        return `Checkpoint #${nextCpNum} staged. Finish your response to the user normally and make no further tool calls; BB will clear the session once this turn ends.`;
+        return `Checkpoint #${nextCpNum} staged. Finish your response to the user normally and make no further tool calls; BB will clear the session once this turn ends.${blockerSuffix}`;
       });
     },
   });
@@ -2222,6 +2466,11 @@ export default async function plugin(bb: BbPluginApi) {
             state.turn_started_at_ms > 0 ? Date.now() - state.turn_started_at_ms : 0,
           canCheckpoint: canCheckpointForState(state),
           checkpointThreshold: currentSettings.checkpointThreshold,
+          stagedAtSeq:
+            state.pending_checkpoint === 1
+              ? (stagedReminderAtSeqByThread.get(threadId) ?? null)
+              : null,
+          supersededAtSeq: supersededAtSeqByThread.get(threadId) ?? null,
         });
         meterSuffix = `\n\n${meter}`;
       }
@@ -2423,6 +2672,8 @@ export default async function plugin(bb: BbPluginApi) {
       ).run(Date.now(), thread.id);
 
       const state = getThreadState(db, thread.id) ?? syncedState;
+      const hadSuperseded = supersededAtSeqByThread.delete(thread.id);
+      const hadStagedReminder = stagedReminderAtSeqByThread.delete(thread.id);
       if (state.pending_checkpoint !== 1 || !state.staged_brief) {
         if (state.warm_checkpoint_requested === 1) {
           const fallbackErr =
@@ -2436,6 +2687,10 @@ export default async function plugin(bb: BbPluginApi) {
              WHERE thread_id = ?`,
           ).run(fallbackErr, Date.now(), thread.id);
         }
+        if (hadSuperseded || hadStagedReminder) {
+          const clearedState = getThreadState(db, thread.id) ?? state;
+          await syncHostSession(clearedState);
+        }
         bb.rpc.experimental_invalidate([`freehand:thread:${thread.id}`]);
         return;
       }
@@ -2448,7 +2703,12 @@ export default async function plugin(bb: BbPluginApi) {
           : await listThreadEventsAfter(bb, thread.id, stagedAtSeq);
 
       const hasPostStageSteer = postStageEvents.some(
-        (ev) => ev.type === "turn/input/accepted",
+        (ev) =>
+          ev.type === "turn/input/accepted" &&
+          !hasParentToolCallId(ev.data) &&
+          (!state.root_provider_thread_id ||
+            !ev.data.providerThreadId ||
+            ev.data.providerThreadId === state.root_provider_thread_id),
       );
       const hasPostStageInterrupt = postStageEvents.some(
         (ev) => ev.type === "system/thread/interrupted",
@@ -2467,6 +2727,10 @@ export default async function plugin(bb: BbPluginApi) {
             ? "Staged checkpoint skipped because a follow-up message arrived before turn end."
             : `Staged checkpoint skipped because ${liveSubagents.length} background subagent(s) were still active (${liveSubagents.map((t) => t.description).join(", ")}).`;
         clearStagedCheckpoint(db, thread.id, abortReason);
+        if (hadSuperseded || hadStagedReminder) {
+          const clearedState = getThreadState(db, thread.id) ?? state;
+          await syncHostSession(clearedState);
+        }
         await bb.experimental_hooks.recheck("message.dispatch");
         bb.rpc.experimental_invalidate([`freehand:thread:${thread.id}`]);
         return;
@@ -2495,6 +2759,10 @@ export default async function plugin(bb: BbPluginApi) {
           thread.id,
           `Failed to clear session context: ${msg}`,
         );
+        if (hadSuperseded || hadStagedReminder) {
+          const clearedState = getThreadState(db, thread.id) ?? state;
+          await syncHostSession(clearedState);
+        }
         await bb.experimental_hooks.recheck("message.dispatch");
         bb.rpc.experimental_invalidate([`freehand:thread:${thread.id}`]);
         return;
@@ -2637,13 +2905,25 @@ export default async function plugin(bb: BbPluginApi) {
       case "archived":
       case "deleted": {
         await withThreadLock(event.thread.id, async () => {
+          const hadSuperseded = supersededAtSeqByThread.delete(event.thread.id);
+          const hadStagedReminder = stagedReminderAtSeqByThread.delete(event.thread.id);
           const state = getThreadState(db, event.thread.id);
-          if (!state || state.pending_checkpoint !== 1) return;
+          if (!state) return;
+          if (state.pending_checkpoint !== 1) {
+            if (hadSuperseded || hadStagedReminder) {
+              await syncHostSession(state);
+            }
+            return;
+          }
           clearStagedCheckpoint(
             db,
             event.thread.id,
             `Staged checkpoint dropped because the turn ${event.outcome}.`,
           );
+          const clearedRow = getThreadState(db, event.thread.id);
+          if (clearedRow) {
+            await syncHostSession(clearedRow);
+          }
           await bb.experimental_hooks.recheck("message.dispatch");
           bb.rpc.experimental_invalidate([`freehand:thread:${event.thread.id}`]);
         });
@@ -2723,6 +3003,8 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.events.on("thread.deleted", async ({ thread }) => {
     await withThreadLock(thread.id, async () => {
+      supersededAtSeqByThread.delete(thread.id);
+      stagedReminderAtSeqByThread.delete(thread.id);
       const state = getThreadState(db, thread.id);
       const deleteTx = db.transaction(() => {
         db.prepare(`DELETE FROM bg_tasks WHERE thread_id = ?`).run(thread.id);

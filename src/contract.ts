@@ -67,6 +67,8 @@ export const sessionSnapshotSchema = z
     meterStepInterval: z.number().int().min(1).max(50),
     canCheckpoint: z.boolean().optional(),
     checkpointThreshold: z.string().optional(),
+    stagedAtSeq: z.number().int().nonnegative().nullable().optional(),
+    supersededAtSeq: z.number().int().nonnegative().nullable().optional(),
   })
   .strict();
 
@@ -344,6 +346,8 @@ export function formatMeterLine(params: {
   elapsedMs: number;
   canCheckpoint?: boolean;
   checkpointThreshold?: string;
+  stagedAtSeq?: number | null;
+  supersededAtSeq?: number | null;
 }): string {
   const ctxPart = `ctx ${formatContextSummary(
     params.usedTokens,
@@ -354,26 +358,31 @@ export function formatMeterLine(params: {
     params.cachedInputTokens,
     params.usedTokens,
   );
-  const cueBand =
-    params.canCheckpoint !== false
-      ? getMeterCueBand(
-          params.usedTokens,
-          params.effectiveCeilingTokens,
-          params.checkpointThreshold,
-        )
-      : 0;
+  const canCheckpoint = params.canCheckpoint !== false;
+  const superseded = canCheckpoint && (params.supersededAtSeq ?? 0) > 0;
+  const staged = canCheckpoint && (params.stagedAtSeq ?? 0) > 0;
+  const cueBand = canCheckpoint
+    ? getMeterCueBand(
+        params.usedTokens,
+        params.effectiveCeilingTokens,
+        params.checkpointThreshold,
+      )
+    : 0;
   const nearAutoCompact =
     params.effectiveCeilingTokens > 0 &&
     Math.round((params.usedTokens / params.effectiveCeilingTokens) * 100) >=
       METER_URGENT_CUE_PERCENT;
-  const cuePart =
-    cueBand === 2
-      ? nearAutoCompact
-        ? " | nearing auto-compact — call freehand_checkpoint before new work"
-        : " | past checkpoint target — call freehand_checkpoint before new work"
-      : cueBand === 1
-        ? " | call freehand_checkpoint at next clean boundary"
-        : "";
+  const cuePart = superseded
+    ? " | prior staged checkpoint was cancelled by queued input — re-call freehand_checkpoint now"
+    : staged
+      ? " | checkpoint already staged — finish turn now or re-call freehand_checkpoint to refresh brief"
+      : cueBand === 2
+        ? nearAutoCompact
+          ? " | nearing auto-compact — call freehand_checkpoint before new work"
+          : " | past checkpoint target — call freehand_checkpoint before new work"
+        : cueBand === 1
+          ? " | call freehand_checkpoint at next clean boundary"
+          : "";
 
   return `[meter] step ${params.step} | ${ctxPart} | cached ${cachePct}% | CP #${params.checkpointCount} | ${formatElapsedMinutes(params.elapsedMs)}${cuePart}`;
 }
