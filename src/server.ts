@@ -2516,13 +2516,11 @@ export default async function plugin(bb: BbPluginApi) {
       return { tools: [], skills: [] };
     }
 
-    const isSideChat =
-      ctx.origin.kind === "fork" && ctx.origin.pluginId === "side-chat";
     const isSmallModel =
       !currentSettings.allowSmallModels &&
       typeof ctx.provider.model === "string" &&
       SMALL_MODEL_RE.test(ctx.provider.model);
-    const nextConfiguredTools: 1 | 2 = isSideChat || isSmallModel ? 1 : 2;
+    const nextConfiguredTools: 1 | 2 = isSmallModel ? 1 : 2;
 
     const state = ensureThreadStateRow({
       threadId: ctx.thread.id,
@@ -2552,7 +2550,7 @@ export default async function plugin(bb: BbPluginApi) {
       void syncHostSession(state);
     }
 
-    if (isSideChat || isSmallModel) {
+    if (isSmallModel) {
       const readOnlyMemory = buildConfiguredInstructions({
         includeContract: false,
         activeMemory: state.active_memory === 1,

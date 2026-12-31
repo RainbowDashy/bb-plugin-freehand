@@ -267,7 +267,7 @@ describe("meter-hook.mjs subprocess execution", () => {
       .systemMessage.systemMessage;
     expect(atUrgentLine).toContain("nearing auto-compact — call freehand_checkpoint before new work");
 
-    // Side chats / small models / unattached sessions (canCheckpoint: false) omit the cue even at 85%.
+    // Small models / unattached sessions (canCheckpoint: false) omit the cue even at 85%.
     writeSession("agy_readonly", {
       providerId: "antigravity-plus",
       modelContextWindow: 1_048_576,

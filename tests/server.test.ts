@@ -314,7 +314,7 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
     expect(scan.privateDependencies).toEqual([]);
   });
 
-  it("enforces small-model gating, side-chat read-only mode, and synchronous fork inheritance", async () => {
+  it("enforces small-model gating, side-chat checkpoint support, and synchronous fork inheritance", async () => {
     const { harness, env } = await setupServer();
     disposers.push(() => harness.lifecycle.dispose());
 
@@ -386,7 +386,8 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
       lastAssistantText: "Checkpoint complete.",
     });
 
-    // Forked side-chat synchronously inherits pinned + brief + footer, but omits freehand_checkpoint
+    // Forked side-chat on a frontier model synchronously inherits pinned + brief + footer
+    // and gets full checkpoint + recall tools.
     const sideChatCfg = await harness.behavior.resolveAgentConfiguration(
       makePluginAgentConfigurationContext({
         thread: { id: "thr_side", title: "Side", parentThreadId: null, sourceThreadId: "thr_main" },
@@ -394,10 +395,104 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
         provider: { id: "antigravity-plus", model: "gemini-4-carbon" },
       }),
     );
-    expect(sideChatCfg.tools.map((t) => t.name)).toEqual(["freehand_recall"]);
+    expect(sideChatCfg.tools.map((t) => t.name)).toEqual([
+      "freehand_checkpoint",
+      "freehand_recall",
+    ]);
+    expect(sideChatCfg.skills).toEqual(["freehand"]);
     expect(sideChatCfg.instructions).toContain("Never drop tests");
     expect(sideChatCfg.instructions).toContain("Core engine ready.");
-    expect(sideChatCfg.instructions).not.toContain("freehand_checkpoint");
+    expect(sideChatCfg.instructions).toContain("freehand_checkpoint");
+
+    // Side-chat can commit its own independent checkpoint without mutating thr_main.
+    env.pushEvent("thr_side", {
+      scope: { kind: "thread" },
+      type: "thread/identity",
+      data: { providerThreadId: "prov_side_1" },
+    } as never);
+    env.pushEvent("thr_side", {
+      scope: { kind: "thread" },
+      type: "thread/tokenUsage/updated",
+      data: {
+        providerThreadId: "prov_side_1",
+        tokenUsage: {
+          modelContextWindow: 1_048_576,
+          last: {
+            inputTokens: 12_000,
+            cachedInputTokens: 30_000,
+            outputTokens: 1_000,
+            reasoningOutputTokens: 0,
+            totalTokens: 43_000,
+          },
+          total: {
+            inputTokens: 12_000,
+            cachedInputTokens: 30_000,
+            outputTokens: 1_000,
+            reasoningOutputTokens: 0,
+            totalTokens: 43_000,
+          },
+        },
+      },
+    } as never);
+    await harness.behavior.callAgentTool(
+      "freehand_checkpoint",
+      { brief: "Side-chat deep dive checkpoint." },
+      { threadId: "thr_side", projectId: "proj_1" },
+    );
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_side",
+        projectId: "proj_1",
+        environmentId: "env_1",
+        sourceThreadId: "thr_main",
+        originKind: "fork",
+        originPluginId: "side-chat",
+      }),
+      lastAssistantText: "Side-chat checkpoint complete.",
+    });
+
+    const sideState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_side" }),
+    );
+    expect(sideState.sessionToolsState).toBe("attached");
+    expect(sideState.checkpointCount).toBe(2);
+    expect(sideState.pinned).toBe("Never drop tests");
+    expect(sideState.brief).toBe("Side-chat deep dive checkpoint.");
+
+    const mainState = threadInspectorStateSchema.parse(
+      await harness.behavior.callRpc("getThreadState", { threadId: "thr_main" }),
+    );
+    expect(mainState.checkpointCount).toBe(1);
+    expect(mainState.brief).toBe("Core engine ready.");
+
+    const sideSessionCalls = env.hostCalls.filter(
+      (c) =>
+        c.method === "writeSession" &&
+        (c.input as { providerThreadId?: string }).providerThreadId === "prov_side_1",
+    );
+    expect(sideSessionCalls.length).toBeGreaterThan(0);
+    expect(sideSessionCalls[sideSessionCalls.length - 1]!.input).toMatchObject({
+      session: { canCheckpoint: true },
+    });
+
+    // Small-model side-chat still stays read-only (freehand_recall only) while inheriting memory.
+    const smallSideChatCfg = await harness.behavior.resolveAgentConfiguration(
+      makePluginAgentConfigurationContext({
+        thread: {
+          id: "thr_side_small",
+          title: "Side Small",
+          parentThreadId: null,
+          sourceThreadId: "thr_main",
+        },
+        origin: { kind: "fork", pluginId: "side-chat" },
+        provider: { id: "antigravity-plus", model: "gemini-2.5-flash" },
+      }),
+    );
+    expect(smallSideChatCfg.tools.map((t) => t.name)).toEqual(["freehand_recall"]);
+    expect(smallSideChatCfg.skills).toEqual([]);
+    expect(smallSideChatCfg.instructions).toContain("Never drop tests");
+    expect(smallSideChatCfg.instructions).toContain("Core engine ready.");
+    expect(smallSideChatCfg.instructions).not.toContain("freehand_checkpoint");
   });
 
   it("enforces background-task guard, minimum-work floor, wait-lock, mode:'start' continuation, and hop cap", async () => {
@@ -2434,7 +2529,7 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
     expect(forkBState.checkpointCount).toBe(3);
     expect(forkBState.checkpoints.map((cp) => cp.cpNumber)).toEqual([1, 2, 3]);
 
-    // 5. Side-chat fork still gets read-only recall even if thread.created runs before configure().
+    // 5. Side-chat fork gets full checkpoint + recall tools and inherited memory even if thread.created runs before configure().
     env.sourceThreadIdById.set("thr_side_race", "thr_src");
     await harness.behavior.emitThreadEvent("thread.created", {
       thread: makeThreadResponse({
@@ -2460,10 +2555,14 @@ describe("server.ts orchestration, guards, lifecycle, overflow recovery, and bla
         provider: { id: "antigravity-plus", model: "gemini-4-neon" },
       }),
     );
-    expect(sideRaceCfg.tools.map((t) => t.name)).toEqual(["freehand_recall"]);
+    expect(sideRaceCfg.tools.map((t) => t.name)).toEqual([
+      "freehand_checkpoint",
+      "freehand_recall",
+    ]);
+    expect(sideRaceCfg.skills).toEqual(["freehand"]);
     expect(sideRaceCfg.instructions).toContain("Preserve public API");
     expect(sideRaceCfg.instructions).toContain("CP2: implementation ready for rollout.");
-    expect(sideRaceCfg.instructions).not.toContain("freehand_checkpoint");
+    expect(sideRaceCfg.instructions).toContain("freehand_checkpoint");
   });
 
   it("handles review edge cases: concurrent sync+configure, disabled forks, placeholder recovery, post-session clear, turn.failed fork lookup, and shared-session deletion", async () => {

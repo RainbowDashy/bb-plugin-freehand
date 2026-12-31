@@ -47,7 +47,7 @@ Clearing the provider session does not throw history away. FreeHand indexes ever
 
 ## Using it
 
-Most of the time you do not need to touch anything. FreeHand turns on by default for main frontier-model threads, and stays off on Side Chats and small fast models (Haiku, Flash, Mini) where self-managed resets hurt quality. Just steer and correct the agent in chat as usual.
+Most of the time you do not need to touch anything. FreeHand turns on by default for frontier-model threads (including forks and Side Chats), while small fast models (Haiku, Flash, Mini, Luna) stay read-only (`freehand_recall` only) unless `allowSmallModels` is enabled. Just steer and correct the agent in chat as usual.
 
 - **FreeHand pill in BB.** Sitting above the composer (or in the Thread Context Card on wide panes), it shows live context size, cache hit share, and checkpoint count.
 - **Checkpoint button.** Click **Checkpoint** (or **Queue checkpoint** in the inspector during an active turn) when context gets heavy. BB sends a hidden `agent-only` prompt with no user bubble in chat, asking the warm agent to write its own `pinned` and `brief` before resetting. If a turn is already running, the request waits in the queue until that turn finishes.
@@ -70,7 +70,7 @@ Configure in `Settings -> Installed plugins -> FreeHand Memory` or with `bb plug
 
 | Setting | Default | What it controls |
 | --- | --- | --- |
-| `enabledByDefault` | `true` | Enable FreeHand on new main threads unless turned off per thread. |
+| `enabledByDefault` | `true` | Enable FreeHand on new threads unless turned off per thread. |
 | `passiveMeterHooks` | `true` | Keep `agy`, `claude-code`, `codex`, `pi`, and `omp` meter hooks/extensions installed on connected hosts. |
 | `meterStepInterval` | `5` | Steps between `[meter]` updates (`1` to `50`; `1` emits every step). |
 | `checkpointThreshold` | `"400k"` | When to cue `freehand_checkpoint`: a token target (`"400k"`, auto-clamped on smaller windows), a percentage of the auto-compact ceiling (`"65%"`, 10%–95%), or `"off"`. |

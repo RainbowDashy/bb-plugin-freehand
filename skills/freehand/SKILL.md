@@ -30,7 +30,7 @@ BB appends mechanical ground truth automatically on clear: files edited via file
 
 - **`next_step` floor and hop cap.** Passing `next_step` requires at least 20,000 tokens or 4 tool calls since the last clear so sessions cannot loop on empty resets. Unattended chains pause after `maxAutoCheckpoints` hops and save the planned `next_step` in the footer for user confirmation.
 - **Background tasks.** Detached `local_bash` commands (such as dev servers) carry over into the mechanical footer automatically. Live background subagents block checkpointing by default so in-flight work is not lost; wait for them, or pass `force: true` to abort them and checkpoint now.
-- **Scope limits.** FreeHand stands down while `blackhole` is enabled. Side chats and small fast models (`haiku`, `flash`, `mini`, `luna`, unless `allowSmallModels` is enabled) receive read-only working memory and `freehand_recall` only. A manual `bb thread clear` drops active working memory while keeping prior checkpoints searchable in `freehand_recall`.
+- **Scope limits.** FreeHand stands down while `blackhole` is enabled. Small fast models (`haiku`, `flash`, `mini`, `luna`, unless `allowSmallModels` is enabled) receive read-only working memory and `freehand_recall` only. A manual `bb thread clear` drops active working memory while keeping prior checkpoints searchable in `freehand_recall`.
 
 ## Searching archived history (`freehand_recall`)
 
